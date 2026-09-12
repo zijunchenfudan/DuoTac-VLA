@@ -1,6 +1,53 @@
-# openpi
+# DuoTac-VLA
 
-openpi holds open-source models and packages for robotics, published by the [Physical Intelligence team](https://www.physicalintelligence.company/).
+DuoTac-VLA enhances a pretrained vision-language-action model with tactile sensing
+through a temporally decoupled dual-route injection mechanism:
+
+- **Static route:** injects the instantaneous tactile observation into the VLM as
+  discrete contact evidence for high-level reasoning.
+- **Dynamic route:** encodes a short history of tactile observations as per-finger
+  tokens for the Action Expert, capturing contact dynamics for low-level control.
+- **Dual route:** combines the static and dynamic routes while keeping their temporal
+  granularities explicitly decoupled.
+
+A **stage-aware gating mechanism** activates these routes according to task progress:
+both routes are disabled in the open stage, the static route is enabled while approaching
+contact, and both routes are enabled after contact for coordinated reasoning and control.
+
+### Single-arm and dual-arm setups
+
+Both routes support one or two arms, selected with `tactile_num_arms` in the model config.
+Tactile inputs are laid out arm-major, so a dual-arm observation is the concatenation of the
+two per-arm vectors (`[arm0 20 dims, arm1 20 dims]` for five fingers with four dimensions each):
+
+| Field | Single arm | Dual arm |
+| ----- | ---------- | -------- |
+| `tactile_num_arms` | `1` | `2` |
+| `tactile_dim` | `20` | `40` |
+| `tactile_num_fingers` | `5` (per arm) | `5` (per arm) |
+| Dynamic-route tokens | `5` | `10` |
+| `stage_state_index` | `7` | `(7, 15)` — one gripper index per arm, required |
+| `static_route_activation_threshold` | `-0.90` | scalar (shared) or `(left, right)` |
+| `dynamic_route_activation_threshold` | `0.30` | scalar (shared) or `(left, right)` |
+| `dynamic_route_contact_baseline` | 20 values | 40 values, arm-major |
+
+The two routes gate at different granularities. The **dynamic route** gates per arm: each arm
+infers its stage from its own gripper dimension and its own fingers' tactile RMS, so an idle
+open hand keeps its tokens masked while the other hand grasps. The sequence length is constant
+either way — gating only changes the attention mask. The **static route** gates both arms
+together and always writes the full tactile vector into a single `Tactile:` prompt section,
+which keeps the prompt structure identical to the single-arm case.
+
+Gate thresholds and baselines are dataset-specific calibration results. Dual-arm parameters must
+be calibrated offline with `scripts/calibrate_stage_aware_gate.py` (set `NUM_ARMS = 2` and
+`STAGE_STATE_INDICES` to the dataset's gripper indices); single-arm values cannot be reused for a
+dual-arm task, and one arm's values cannot be mirrored onto the other. Until a dual-arm task is
+calibrated, leave `stage_aware_gating_enabled=False` so tactile tokens simply stay active
+instead of being gated by unvalidated thresholds.
+
+This implementation is built on the open-source [OpenPI](https://github.com/Physical-Intelligence/openpi)
+codebase and retains its `openpi` Python import namespace for compatibility with
+pretrained checkpoints and client tooling.
 
 Currently, this repo contains three types of models:
 - the [π₀ model](https://www.physicalintelligence.company/blog/pi0), a flow-based vision-language-action model (VLA).
@@ -36,7 +83,7 @@ The repo has been tested with Ubuntu 22.04, we do not currently support other op
 When cloning this repo, make sure to update submodules:
 
 ```bash
-git clone --recurse-submodules git@github.com:Physical-Intelligence/openpi.git
+git clone --recurse-submodules <anonymous-repository-url> DuoTac-VLA
 
 # Or if you already cloned the repo:
 git submodule update --init --recursive

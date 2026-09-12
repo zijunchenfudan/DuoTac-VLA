@@ -85,6 +85,34 @@ def test_tokenize_no_prompt():
         transform({})
 
 
+def test_static_tactile_route_requires_tactile_input():
+    transform = _transforms.TokenizePrompt(
+        _tokenizer.PaligemmaTokenizer(),
+        use_static_tactile_route=True,
+    )
+
+    with pytest.raises(ValueError, match="use_static_tactile_route=True"):
+        transform({"prompt": "Pick up the object", "state": np.zeros(8)})
+
+
+def test_stage_aware_static_route_activation():
+    tokenizer = _tokenizer.PaligemmaTokenizer(
+        max_len=200,
+        stage_state_index=7,
+        static_route_activation_threshold=0.0,
+    )
+    tactile = np.zeros(20, dtype=np.float32)
+    open_state = np.zeros(8, dtype=np.float32)
+    open_state[7] = -1.0
+    pre_contact_state = open_state.copy()
+    pre_contact_state[7] = 1.0
+
+    _, open_mask = tokenizer.tokenize("Pick up the object", open_state, tactile)
+    _, pre_contact_mask = tokenizer.tokenize("Pick up the object", pre_contact_state, tactile)
+
+    assert pre_contact_mask.sum() > open_mask.sum()
+
+
 def test_transform_dict():
     # Rename and remove keys.
     input = {"a": {"b": 1, "c": 2}}

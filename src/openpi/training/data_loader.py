@@ -138,11 +138,26 @@ def create_torch_dataset(
         return FakeDataset(model_config, num_samples=1024)
 
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+
+    delta_timestamps = {
+        key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+    }
+
+    # ---- Tactile history frame sequence ----
+    history = data_config.dynamic_history_len
+
+    if history > 1:
+        # Multiple history frames: load every required time step from the same physical column.
+        delta_timestamps["observation.tactile"] = [
+            t / dataset_meta.fps for t in range(1 - history, 1)
+        ]
+    elif history == 1:
+        # Current frame only; set delta_timestamps explicitly for consistency.
+        delta_timestamps["observation.tactile"] = [0.0]
+
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
-        delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
-        },
+        delta_timestamps=delta_timestamps,
     )
 
     if data_config.prompt_from_task:

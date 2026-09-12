@@ -2,7 +2,9 @@
 assets/
 checkpoints/
 data/
+eval_results*/
 wandb/
+/DuoTac_VLA.zip
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -48,13 +50,15 @@ htmlcov/
 .nox/
 .coverage
 .coverage.*
-.cache
+.cache/
+.ruff_cache/
+.pyright/
+.pytest_cache/
+.hypothesis/
 nosetests.xml
 coverage.xml
 *.cover
 *.py,cover
-.hypothesis/
-.pytest_cache/
 cover/
 
 # Translations
@@ -129,12 +133,26 @@ celerybeat.pid
 
 # Environments
 .env
-.venv
+.env.*
+!.env.example
+!.env.template
+.venv/
+.venv-*/
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
+.direnv/
+.conda/
+conda-env/
+
+# Tool and runtime caches
+.uv_cache/
+.pip_cache/
+*.cache
+*.tmp
+*.temp
 
 # Spyder project settings
 .spyderproject

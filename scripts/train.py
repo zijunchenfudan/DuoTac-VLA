@@ -73,11 +73,32 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = 
 def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shape: at.Params) -> at.Params:
     """Loads and validates the weights. Returns a loaded subset of the weights."""
     loaded_params = loader.load(params_shape)
-    at.check_pytree_equality(expected=params_shape, got=loaded_params, check_shapes=True, check_dtypes=True)
 
+    # checkpoint 里缺失的参数会保持模型自身的随机初始化，这是预期内的，有两种来源：
+    #   - DuoTac-VLA 的 dynamic_tactile_encoder 是加在预训练 VLA 之上的新模块；
+    #   - 微调到动作维度不同的机器人时，依赖 action_dim 的投影层形状对不上，被
+    #     weight_loaders._merge_params 跳过（它会另行打印每个参数的新旧形状）。
+    # 这里把缺失项显式列出来，再对「真正加载了的」参数做严格的形状/dtype 校验。
+    # 之前是按错误信息里是否含 "dynamic_tactile_encoder" 来豁免，会把形状不符一起吞掉 ——
+    # 结构检查在缺失键那一层就抛出，根本走不到形状比较。
+    flat_shape = traverse_util.flatten_dict(params_shape)
+    flat_loaded = traverse_util.flatten_dict(loaded_params)
+    if missing := sorted("/".join(map(str, k)) for k in flat_shape if k not in flat_loaded):
+        logging.warning(
+            "以下 %d 个参数不在 checkpoint 中，将从头初始化：\n%s",
+            len(missing),
+            "\n".join(f"  {k}" for k in missing),
+        )
+
+    at.check_pytree_equality(
+        expected=traverse_util.unflatten_dict({k: v for k, v in flat_shape.items() if k in flat_loaded}),
+        got=loaded_params,
+        check_shapes=True,
+        check_dtypes=True,
+    )
     # Remove jax.ShapeDtypeStruct from the loaded params. This makes sure that only the loaded params are returned.
     return traverse_util.unflatten_dict(
-        {k: v for k, v in traverse_util.flatten_dict(loaded_params).items() if not isinstance(v, jax.ShapeDtypeStruct)}
+        {k: v for k, v in flat_loaded.items() if not isinstance(v, jax.ShapeDtypeStruct)}
     )
 
 

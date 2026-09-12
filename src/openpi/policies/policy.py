@@ -65,7 +65,7 @@ class Policy(BasePolicy):
             self._rng = rng or jax.random.key(0)
 
     @override
-    def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
+    def infer(self, obs: dict, *, noise: np.ndarray | None = None, **extra_sample_kwargs) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
@@ -86,6 +86,8 @@ class Policy(BasePolicy):
             if noise.ndim == 2:  # If noise is (action_horizon, action_dim), add batch dimension
                 noise = noise[None, ...]  # Make it (1, action_horizon, action_dim)
             sample_kwargs["noise"] = noise
+        # 逐次调用的采样参数（例如 RTC 的 rtc_prev_chunk / rtc_weights）。
+        sample_kwargs.update({k: v for k, v in extra_sample_kwargs.items() if v is not None})
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
@@ -99,7 +101,11 @@ class Policy(BasePolicy):
         else:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
 
+        # RTC 要用「模型自己空间」里的上一段 chunk（归一化 + delta 之后），
+        # 而不是经过 _output_transform 反归一化/反 delta 的绝对动作。留一份原始输出。
+        raw_actions = outputs["actions"]
         outputs = self._output_transform(outputs)
+        outputs["actions_model_space"] = raw_actions
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }

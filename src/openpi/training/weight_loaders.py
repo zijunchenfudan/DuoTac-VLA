@@ -89,9 +89,25 @@ def _merge_params(loaded_params: at.Params, params: at.Params, *, missing_regex:
 
     # First, take all weights that are a subset of the reference weights.
     result = {}
+    shape_mismatched = []
     for k, v in flat_loaded.items():
         if k in flat_ref:
+            # 形状不符的参数直接跳过，让它保持模型自己的随机初始化。
+            # 最典型的情形是微调到动作维度不同的机器人：action_in_proj / action_out_proj 依赖
+            # action_dim，checkpoint 的 32 维填不进 47 维的位置。此处不拦截的话，下游
+            # state.replace_by_pure_dict 会照单全收（它不校验形状），一直到第一次前向传播
+            # 才报一个离病因很远的矩阵乘法错误。
+            if v.shape != flat_ref[k].shape:
+                shape_mismatched.append((k, flat_ref[k].shape, v.shape))
+                continue
             result[k] = v.astype(flat_ref[k].dtype) if v.dtype != flat_ref[k].dtype else v
+
+    if shape_mismatched:
+        logger.warning(
+            "以下 %d 个参数在 checkpoint 中的形状与当前模型不符，将从头初始化：\n%s",
+            len(shape_mismatched),
+            "\n".join(f"  {k}: 模型需要 {want}, checkpoint 提供 {got}" for k, want, got in shape_mismatched),
+        )
 
     flat_loaded.clear()
 

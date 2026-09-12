@@ -9,6 +9,7 @@ import numpy as np
 from openpi_client import image_tools
 
 from openpi.models import tokenizer as _tokenizer
+from openpi.policies import evt2_root_rot as _evt2_root_rot
 from openpi.shared import array_typing as at
 from openpi.shared import normalize as _normalize
 
@@ -164,7 +165,7 @@ class Unnormalize(DataTransformFn):
             data,
             self.norm_stats,
             self._unnormalize_quantile if self.use_quantiles else self._unnormalize,
-            strict=True,
+            strict=False,
         )
 
     def _unnormalize(self, x, stats: NormStats):
@@ -248,6 +249,7 @@ class AbsoluteActions(DataTransformFn):
 class TokenizePrompt(DataTransformFn):
     tokenizer: _tokenizer.PaligemmaTokenizer
     discrete_state_input: bool = False
+    use_static_tactile_route: bool = False
 
     def __call__(self, data: DataDict) -> DataDict:
         if (prompt := data.pop("prompt", None)) is None:
@@ -259,10 +261,16 @@ class TokenizePrompt(DataTransformFn):
         else:
             state = None
 
+        if self.use_static_tactile_route:
+            if (tactile := data.get("tactile", None)) is None:
+                raise ValueError("Tactile is required when use_static_tactile_route=True.")
+        else:
+            tactile = None
+
         if not isinstance(prompt, str):
             prompt = prompt.item()
 
-        tokens, token_masks = self.tokenizer.tokenize(prompt, state)
+        tokens, token_masks = self.tokenizer.tokenize(prompt, state, tactile)
         return {**data, "tokenized_prompt": tokens, "tokenized_prompt_mask": token_masks}
 
 
@@ -336,6 +344,131 @@ class PadStatesAndActions(DataTransformFn):
             data["actions"] = pad_to_dim(data["actions"], self.model_action_dim, axis=-1)
         return data
 
+@dataclasses.dataclass(frozen=True)
+class DropTactileProximity(DataTransformFn):
+    """Drop the last dimension (proximity) for each finger.
+
+    The input tactile layout is assumed to be finger-major, matching
+    ``pi0._reshape_to_per_finger``:
+        [..., A * F * raw_per_finger_dim]
+        = [F0_Fx, F0_Fy, F0_Fz, F0_prox, F1_Fx, ..., F_last_prox]
+    Output:
+        [..., A * F * (raw_per_finger_dim - 1)]
+        = [F0_Fx, F0_Fy, F0_Fz, F1_Fx, ..., F_last_Fz]
+
+    双臂（num_arms=2）时输入按臂优先拼接，即 [臂0 的 F*4 维, 臂1 的 F*4 维]。
+    由于每根手指的 proximity 都在自己那 4 维的末位，裁剪逻辑与臂数无关，
+    num_arms 只用于计算总手指数和校验输入维度。
+
+    This must run before Normalize / SelectDynamicTactileHistory so that the
+    normalization statistics are computed from the reduced data.
+    """
+    num_arms: int = 1             # 手臂数：1 = 单臂，2 = 双臂
+    num_fingers: int = 5          # 每条手臂的手指数（不是总数）
+    raw_per_finger_dim: int = 4   # Original per-finger dataset dimension, including proximity.
+
+    def __call__(self, data: DataDict) -> DataDict:
+        if "tactile" not in data:
+            return data
+        tac = np.asarray(data["tactile"], dtype=np.float32)
+        total_fingers = self.num_arms * self.num_fingers
+        expected = total_fingers * self.raw_per_finger_dim
+        if tac.shape[-1] != expected:
+            raise ValueError(
+                f"DropTactileProximity: expected last dimension = {expected} "
+                f"(num_arms={self.num_arms} * num_fingers={self.num_fingers} "
+                f"* raw_per_finger_dim={self.raw_per_finger_dim}), got {tac.shape[-1]}"
+            )
+        leading = tac.shape[:-1]
+        # [..., A*F*4] -> [..., A*F, 4] -> drop last dimension -> [..., A*F, 3] -> [..., A*F*3]
+        tac = tac.reshape(*leading, total_fingers, self.raw_per_finger_dim)[..., :-1]
+        out_dim = total_fingers * (self.raw_per_finger_dim - 1)
+        data["tactile"] = tac.reshape(*leading, out_dim)
+        return data
+
+
+@dataclasses.dataclass(frozen=True)
+class Evt2HeadingCanonicalize(DataTransformFn):
+    """Remove episode-init yaw from state and action root 6D (dataset-side).
+
+    EVT2 全身 47 维里最后 6 维是 root 姿态的 rot6d 表示。state 来自 IMU 坐标系、
+    action 来自 master/GMR 坐标系，两者主要差一个「每条 episode 近似恒定的 yaw 偏移」
+    （倾角只差约 1 度）。绝对 yaw 在跨 episode 时占据了大部分差异；各自扣掉本条 episode
+    的初始 yaw 之后，state 与 action 能对齐到约 3 度。
+
+    因此这里对两条流分别做朝向规范化：各自左乘 Rz(-该流的初始 yaw)。roll/pitch 不动
+    （相对重力是绝对量），只消掉「机器人一开始朝哪个方向」这个与任务无关的自由度。
+
+    必须在 Normalize 之前执行 —— 它改的是原始物理量，归一化统计量要按规范化之后的分布算，
+    所以启用或改动本变换后必须重算 norm stats。
+    需要样本里带 episode_index：RepackTransform 会丢弃未映射的键，记得在 repack 里保留它。
+    初始 yaw 表为空时整个变换是 no-op，方便在表还没生成时先把管线跑通。
+    """
+
+    # 每条 episode 的初始 yaw（弧度），下标即 episode_index。
+    init_yaw_state: Sequence[float] = ()
+    init_yaw_action: Sequence[float] = ()
+    root_start: int = 41
+    root_stop: int = 47
+
+    def __call__(self, data: DataDict) -> DataDict:
+        if not self.init_yaw_state or not self.init_yaw_action:
+            return data
+        if "episode_index" not in data:
+            return data
+
+        ep = int(np.asarray(data["episode_index"]).reshape(-1)[0])
+        if ep < 0 or ep >= len(self.init_yaw_state) or ep >= len(self.init_yaw_action):
+            raise IndexError(
+                f"episode_index={ep} 超出朝向初始 yaw 表的范围 "
+                f"(state={len(self.init_yaw_state)}, action={len(self.init_yaw_action)})"
+            )
+        yaw_s = float(self.init_yaw_state[ep])
+        yaw_a = float(self.init_yaw_action[ep])
+        root_slice = slice(self.root_start, self.root_stop)
+
+        if (state := data.get("state")) is not None:
+            state = np.asarray(state, dtype=np.float32)
+            root = _evt2_root_rot.remove_yaw_rot6d(state[..., root_slice], yaw_s)
+            data["state"] = _evt2_root_rot.set_root_rot6d(state, root, root_slice)
+
+        if (actions := data.get("actions")) is not None:
+            actions = np.asarray(actions, dtype=np.float32)
+            root = _evt2_root_rot.remove_yaw_rot6d(actions[..., root_slice], yaw_a)
+            data["actions"] = _evt2_root_rot.set_root_rot6d(actions, root, root_slice)
+
+        # 把 yaw 存下来，推理侧可以据此把预测动作转回世界坐标系。
+        data["heading_yaw_state"] = np.asarray(yaw_s, dtype=np.float32)
+        data["heading_yaw_action"] = np.asarray(yaw_a, dtype=np.float32)
+        data["heading_canonicalized"] = np.True_
+        return data
+
+
+@dataclasses.dataclass(frozen=True)
+class SelectDynamicTactileHistory(DataTransformFn):
+    """Select the normalized tactile history consumed by the dynamic route."""
+    dynamic_history_len: int = 1
+
+    def __call__(self, data: DataDict) -> DataDict:
+        if "tactile" not in data:
+            return data
+
+        tactile = data["tactile"]
+
+        # Inference mode: only the current frame [D], so no split is needed.
+        if np.ndim(tactile) < 2:
+            return data
+
+        # Training mode.
+        h = self.dynamic_history_len
+
+        data["tactile"] = tactile[:h]
+
+        # Remove the history dimension when the history length is one.
+        if h == 1:
+            data["tactile"] = data["tactile"][0]
+
+        return data
 
 def flatten_dict(tree: at.PyTree) -> dict:
     """Flatten a nested dictionary. Uses '/' as the separator."""

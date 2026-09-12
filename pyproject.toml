@@ -1,7 +1,7 @@
 [project]
-name = "openpi"
+name = "duotac-vla"
 version = "0.1.0"
-description = "Physical Intelligence open source repo"
+description = "DuoTac-VLA: temporally decoupled dual-route tactile injection for pretrained VLAs"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
@@ -40,9 +40,6 @@ dependencies = [
     "polars>=1.30.0",
 ]
 
-
-[project.urls]
-Repository = "https://github.com/Physical-Intelligence/openpi"
 
 [dependency-groups]
 dev = [
@@ -134,6 +131,12 @@ known-third-party = ["wandb"]
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+# 项目名是 duotac-vla，但包目录仍是 src/openpi（刻意保留 openpi 导入命名空间，
+# 以兼容预训练 checkpoint 和 openpi-client 工具）。名字与目录对不上时 hatchling
+# 的默认启发式找不到要打包的文件，必须在这里显式指定。
+[tool.hatch.build.targets.wheel]
+packages = ["src/openpi"]
 
 [tool.pytest.ini_options]
 markers = ["manual: should be run manually."]

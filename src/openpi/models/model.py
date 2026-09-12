@@ -93,6 +93,9 @@ class Observation(Generic[ArrayT]):
     image_masks: dict[str, at.Bool[ArrayT, "*b"]]
     # Low-dimensional robot state.
     state: at.Float[ArrayT, "*b s"]
+    # ===== Tactile signal (normalized to [-1, 1]) =====
+    # tactile: at.Float[ArrayT, "*b t f d"] | None = None
+    tactile: at.Float[ArrayT, "..."] | None = None
 
     # Tokenized prompt.
     tokenized_prompt: at.Int[ArrayT, "*b l"] | None = None
@@ -118,10 +121,46 @@ class Observation(Generic[ArrayT]):
                 data["image"][key] = data["image"][key].astype(np.float32) / 255.0 * 2.0 - 1.0
             elif hasattr(data["image"][key], "dtype") and data["image"][key].dtype == torch.uint8:
                 data["image"][key] = data["image"][key].to(torch.float32).permute(0, 3, 1, 2) / 255.0 * 2.0 - 1.0
+        # # Tactile signal normalization.
+        # tactile = data["tactile"]
+        # if tactile is not None:
+        #     # Get the data type for the checks below.
+        #     dt = getattr(tactile, "dtype", None)
+        #     is_torch = str(dt).startswith("torch")
+
+        #     if is_torch:
+        #         tactile = tactile.to(torch.float32)
+        #         log1p = torch.log1p
+        #         clip = torch.clamp
+        #         concat = torch.cat
+        #         where = torch.where
+        #         sum_fn = lambda x, dim: torch.sum(x, dim=dim, keepdim=True)
+        #     else:
+        #         tactile = tactile.astype(np.float32)
+        #         log1p = np.log1p
+        #         clip = np.clip
+        #         concat = lambda x, dim: np.concatenate(x, axis=dim)
+        #         where = np.where
+        #         sum_fn = lambda x, dim: np.sum(x, axis=dim, keepdims=True)
+        #     # Normal and tangential forces (log scaling captures light and heavy contact).
+        #     MAX_FORCE = 65535.0
+        #     forces = tactile[..., 0:6]
+        #     forces = log1p(forces) / np.log(1 + MAX_FORCE) * 2.0 - 1.0
+        #     # Tangential-force direction.
+        #     directions = tactile[..., 6:9]
+        #     directions = where(directions > 360.0, 0.0, directions)
+        #     directions = directions / 360.0 * 2.0 - 1.0
+        #     # Proximity.
+        #     MAX_PROX = 20000000.0
+        #     proximity = tactile[..., 9:12]
+        #     proximity = log1p(proximity) / np.log(1 + MAX_PROX) * 2.0 - 1.0
+        #     proximity = clip(proximity, -1.0, 1.0)
+        #     data["tactile"] = concat([forces, directions, proximity], dim=-1)
         return cls(
             images=data["image"],
             image_masks=data["image_mask"],
             state=data["state"],
+            tactile=data.get("tactile"),
             tokenized_prompt=data.get("tokenized_prompt"),
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
             token_ar_mask=data.get("token_ar_mask"),
@@ -201,6 +240,7 @@ def preprocess_observation(
         images=out_images,
         image_masks=out_masks,
         state=observation.state,
+        tactile=observation.tactile,
         tokenized_prompt=observation.tokenized_prompt,
         tokenized_prompt_mask=observation.tokenized_prompt_mask,
         token_ar_mask=observation.token_ar_mask,
@@ -236,6 +276,34 @@ class BaseModelConfig(abc.ABC):
         graphdef, state = nnx.split(model)
         if remove_extra_params:
             params = ocp.transform_utils.intersect_trees(state.to_pure_dict(), params)
+        # =====================================================================
+        # [Adapter patch] Work around the underlying Flax NNX issue and support old checkpoints.
+        # Inject zero matrices for missing bias parameters before the PyTree check.
+        # =====================================================================
+        import jax.numpy as jnp
+        expected_state = state.to_pure_dict()
+        encoders_to_patch = ['dynamic_tactile_encoder', 'finger_pool']
+        layers_to_patch = [
+            'semantic_norm', 'temporal_key', 'temporal_out_proj', 'k_proj', 'v_proj',
+            'temporal_query_proj', 'temporal_value', 'action_key', 'action_query', 'action_value'
+        ]
+
+        for enc_name in encoders_to_patch:
+            if enc_name in params and enc_name in expected_state:
+                for layer_name in layers_to_patch:
+                    if layer_name in params[enc_name] and layer_name in expected_state[enc_name]:
+                        # The model expects a bias that is absent from the old checkpoint.
+                        if 'bias' in expected_state[enc_name][layer_name] and 'bias' not in params[enc_name][layer_name]:
+                            expected_bias = expected_state[enc_name][layer_name]['bias']
+
+                            # Handle nnx.Param(None) produced by use_bias=False.
+                            if expected_bias is None:
+                                params[enc_name][layer_name]['bias'] = None
+                                logger.info(f"[Patch] Injected None placeholder: {enc_name}.{layer_name}")
+                            else:
+                                params[enc_name][layer_name]['bias'] = jnp.zeros_like(expected_bias)
+                                logger.info(f"[Patch] Injected zero bias: {enc_name}.{layer_name}")
+        # =====================================================================
         at.check_pytree_equality(expected=state.to_pure_dict(), got=params, check_shapes=True, check_dtypes=False)
         state.replace_by_pure_dict(params)
         return nnx.merge(graphdef, state)
