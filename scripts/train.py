@@ -83,7 +83,10 @@ def _load_weights_and_validate(loader: _weight_loaders.WeightLoader, params_shap
     # 结构检查在缺失键那一层就抛出，根本走不到形状比较。
     flat_shape = traverse_util.flatten_dict(params_shape)
     flat_loaded = traverse_util.flatten_dict(loaded_params)
-    if missing := sorted("/".join(map(str, k)) for k in flat_shape if k not in flat_loaded):
+    # bias=None 是 use_bias=False 留下的空位，不是待初始化的参数。
+    if missing := sorted(
+        "/".join(map(str, k)) for k, v in flat_shape.items() if k not in flat_loaded and v is not None
+    ):
         logging.warning(
             "以下 %d 个参数不在 checkpoint 中，将从头初始化：\n%s",
             len(missing),
@@ -168,15 +171,21 @@ def train_step(
     def loss_fn(
         model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
     ):
-        chunked_loss = model.compute_loss(rng, observation, actions, train=True)
-        return jnp.mean(chunked_loss)
+        if getattr(config.model, "use_future_force_prediction", False):
+            chunked_loss, metrics = model.compute_loss_with_metrics(rng, observation, actions, train=True)
+        else:
+            chunked_loss = model.compute_loss(rng, observation, actions, train=True)
+            metrics = {}
+        return jnp.mean(chunked_loss), metrics
 
     train_rng = jax.random.fold_in(rng, state.step)
     observation, actions = batch
 
     # Filter out frozen params.
     diff_state = nnx.DiffState(0, config.trainable_filter)
-    loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, observation, actions)
+    (loss, loss_metrics), grads = nnx.value_and_grad(loss_fn, argnums=diff_state, has_aux=True)(
+        model, train_rng, observation, actions
+    )
 
     params = state.params.filter(config.trainable_filter)
     updates, new_opt_state = state.tx.update(grads, state.opt_state, params)
@@ -205,6 +214,7 @@ def train_step(
         ),
     )
     info = {
+        **loss_metrics,
         "loss": loss,
         "grad_norm": optax.global_norm(grads),
         "param_norm": optax.global_norm(kernel_params),

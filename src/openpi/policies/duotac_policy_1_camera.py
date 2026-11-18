@@ -64,6 +64,8 @@ class DuoTacInputs(transforms.DataTransformFn):
 
         if "tactile" in data:
             inputs["tactile"] = np.asarray(data["tactile"], dtype=np.float32)
+        if "tactile_is_pad" in data:
+            inputs["tactile_is_pad"] = np.asarray(data["tactile_is_pad"], dtype=bool)
 
         # Pad actions to the model action dimension. Keep this for your own dataset.
         # Actions are only available during training.

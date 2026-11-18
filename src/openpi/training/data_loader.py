@@ -127,6 +127,45 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+def _tactile_delta_timestamps(
+    history: int,
+    future_horizon: int,
+    fps: float,
+    *,
+    history_stride: int = 1,
+    future_offsets: Sequence[int] | None = None,
+) -> list[float]:
+    """Return causal history followed by dense or explicitly spaced future targets."""
+    if history < 1:
+        raise ValueError(f"Tactile history must be at least one frame, got {history}.")
+    if future_horizon < 0:
+        raise ValueError(f"Future tactile horizon must be non-negative, got {future_horizon}.")
+    if history_stride < 1:
+        raise ValueError(f"Tactile history stride must be at least one frame, got {history_stride}.")
+    if fps <= 0:
+        raise ValueError(f"Dataset FPS must be positive, got {fps}.")
+    history_offsets = range((1 - history) * history_stride, 1, history_stride)
+    future = list(range(1, future_horizon + 1)) if future_offsets is None else list(future_offsets)
+    if len(future) != future_horizon or any(step <= 0 for step in future) or future != sorted(set(future)):
+        raise ValueError("Future tactile offsets must be increasing positive frames matching future_horizon")
+    return [step / fps for step in history_offsets] + [step / fps for step in future]
+
+
+def _reindex_episode_bounds(dataset: lerobot_dataset.LeRobotDataset, episodes: Sequence[int]) -> None:
+    """Make episode bounds addressable by the original episode id."""
+    bounds = dataset.episode_data_index
+    src_from, src_to = bounds["from"], bounds["to"]
+    if len(src_from) > max(episodes):
+        return
+    width = max(episodes) + 1
+    new_from = torch.full((width,), -1, dtype=src_from.dtype)
+    new_to = torch.full((width,), -1, dtype=src_to.dtype)
+    for position, episode in enumerate(episodes):
+        new_from[episode] = src_from[position]
+        new_to[episode] = src_to[position]
+    dataset.episode_data_index = {"from": new_from, "to": new_to}
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
@@ -143,22 +182,44 @@ def create_torch_dataset(
         key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
     }
 
-    # ---- Tactile history frame sequence ----
-    history = data_config.dynamic_history_len
+    # ---- Tactile history and optional future-target frame sequence ----
+    history = max(
+        data_config.dynamic_history_len,
+        getattr(model_config, "dynamic_history_len", 0)
+        if getattr(model_config, "use_tactile", False)
+        else 0,
+    )
+    future_offsets = getattr(model_config, "future_tactile_offsets", ())
+    future_horizon = len(future_offsets)
+    history_stride = data_config.dynamic_history_stride
+    if getattr(model_config, "use_tactile", False):
+        history_stride = getattr(model_config, "dynamic_history_stride", 1)
+        if data_config.dynamic_history_len > 0 and (
+            data_config.dynamic_history_len != model_config.dynamic_history_len
+            or data_config.dynamic_history_stride != history_stride
+        ):
+            raise ValueError("Model and data tactile history length/stride must match")
 
-    if history > 1:
-        # Multiple history frames: load every required time step from the same physical column.
-        delta_timestamps["observation.tactile"] = [
-            t / dataset_meta.fps for t in range(1 - history, 1)
-        ]
-    elif history == 1:
-        # Current frame only; set delta_timestamps explicitly for consistency.
-        delta_timestamps["observation.tactile"] = [0.0]
+    if history > 0:
+        # Load causal history followed by configured future offsets. A later
+        # transform isolates future targets from the action-conditioning input.
+        delta_timestamps["observation.tactile"] = _tactile_delta_timestamps(
+            history, future_horizon, dataset_meta.fps,
+            history_stride=history_stride,
+            future_offsets=future_offsets,
+        )
 
+    episodes = list(data_config.episodes) if data_config.episodes is not None else None
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
+        episodes=episodes,
         delta_timestamps=delta_timestamps,
     )
+    if episodes is not None:
+        # LeRobot packs episode bounds in selection order, while each frame still
+        # stores its original episode id. Indexing the packed tensor with that id
+        # raises IndexError as soon as a kept episode number is past the subset size.
+        _reindex_episode_bounds(dataset, episodes)
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])

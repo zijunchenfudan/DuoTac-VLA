@@ -11,6 +11,7 @@ from typing import Any, Literal, Protocol, TypeAlias
 
 import etils.epath as epath
 import flax.nnx as nnx
+import numpy as np
 from typing_extensions import override
 import tyro
 
@@ -109,6 +110,11 @@ class DataConfig:
     action_sequence_keys: Sequence[str] = ("action",)
 
     dynamic_history_len: int = 0
+    # History sample spacing in dataset frames; model/data settings must agree.
+    dynamic_history_stride: int = 1
+
+    # If set, only these LeRobot episode indices are loaded. None uses the full dataset.
+    episodes: Sequence[int] | None = None
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
@@ -176,6 +182,62 @@ def _heading_canonicalize_transform(
     )
 
 
+def _select_tactile_channels(model_config: _model.BaseModelConfig) -> _transforms.DataTransformFn | None:
+    """Build the pre-normalization slice, or None when every raw channel is kept."""
+    kept = getattr(model_config, "tactile_kept_raw_indices", lambda: None)()
+    if not kept:
+        return None
+    raw_dim = (
+        model_config.tactile_num_arms
+        * model_config.tactile_raw_num_fingers
+        * model_config.tactile_raw_per_finger_dim
+    )
+    return _transforms.SelectTactileChannels(indices=kept, raw_dim=raw_dim)
+
+
+def _slice_tactile_norm_stats(norm_stats, model_config: _model.BaseModelConfig):
+    """Slice stored per-dimension tactile stats to the channels the model keeps.
+
+    Quantiles of a single channel do not depend on the channels dropped beside it,
+    so this matches recomputing stats after SelectTactileChannels.
+    """
+    if not norm_stats or "tactile" not in norm_stats:
+        return norm_stats
+    kept = getattr(model_config, "tactile_kept_raw_indices", lambda: None)()
+    if not kept:
+        return norm_stats
+    stats = norm_stats["tactile"]
+    width = int(np.asarray(stats.mean).shape[-1])
+    if width == len(kept):
+        return norm_stats
+    raw_dim = (
+        model_config.tactile_num_arms
+        * model_config.tactile_raw_num_fingers
+        * model_config.tactile_raw_per_finger_dim
+    )
+    if width != raw_dim:
+        raise ValueError(
+            f"Tactile norm stats have width {width}, but the raw layout is {raw_dim} "
+            f"and the model keeps {len(kept)} channels."
+        )
+
+    def take(values):
+        if values is None:
+            return None
+        return np.asarray(values)[..., list(kept)]
+
+    sliced = {
+        **norm_stats,
+        "tactile": _normalize.NormStats(
+            mean=take(stats.mean),
+            std=take(stats.std),
+            q01=take(stats.q01),
+            q99=take(stats.q99),
+        ),
+    }
+    return sliced
+
+
 def _robot_action_dim(model_config: _model.BaseModelConfig, action_dim_per_arm: int, num_arms: int) -> int:
     """推断机器人的真实动作维度，用于裁剪输出动作和生成 delta mask。
 
@@ -196,10 +258,21 @@ class ModelTransformFactory(GroupFactory):
     default_prompt: str | None = None
 
     def __call__(self, model_config: _model.BaseModelConfig) -> _transforms.Group:
+        tactile_sequence_transforms: list[_transforms.DataTransformFn] = []
+        if isinstance(model_config, pi0_config.Pi0Config) and model_config.use_tactile:
+            tactile_sequence_transforms.append(
+                _transforms.SelectDynamicTactileHistory(
+                    dynamic_history_len=model_config.dynamic_history_len,
+                    future_horizon=len(model_config.future_tactile_offsets),
+                    allow_history_only=model_config.use_future_force_prediction,
+                )
+            )
+
         match model_config.model_type:
             case _model.ModelType.PI0:
                 return _transforms.Group(
                     inputs=[
+                        *tactile_sequence_transforms,
                         _transforms.InjectDefaultPrompt(self.default_prompt),
                         _transforms.ResizeImages(224, 224),
                         _transforms.TokenizePrompt(
@@ -212,20 +285,12 @@ class ModelTransformFactory(GroupFactory):
                 assert isinstance(model_config, pi0_config.Pi0Config)
                 return _transforms.Group(
                     inputs=[
+                        *tactile_sequence_transforms,
                         _transforms.InjectDefaultPrompt(self.default_prompt),
                         _transforms.ResizeImages(224, 224),
                         _transforms.TokenizePrompt(
-                            _tokenizer.PaligemmaTokenizer(
-                                model_config.max_token_len,
-                                tactile_num_arms=model_config.tactile_num_arms,
-                                tactile_num_fingers=model_config.tactile_num_fingers,
-                                tactile_per_finger_dim=model_config.tactile_per_finger_dim,
-                                stage_aware_gating_enabled=model_config.stage_aware_gating_enabled,
-                                stage_state_index=model_config.stage_state_index,
-                                static_route_activation_threshold=model_config.static_route_activation_threshold,
-                            ),
+                            _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
                             discrete_state_input=model_config.discrete_state_input,
-                            use_static_tactile_route=model_config.use_static_route,
                         ),
                         _transforms.PadStatesAndActions(model_config.action_dim),
                     ],
@@ -263,6 +328,8 @@ class DataConfigFactory(abc.ABC):
     repo_id: str = tyro.MISSING
     # Determines how the assets will be loaded.
     assets: AssetsConfig = dataclasses.field(default_factory=AssetsConfig)
+    # If set, training loads only these episode indices.
+    episodes: tuple[int, ...] | None = None
     # Base config that will be updated by the factory.
     base_config: tyro.conf.Suppress[DataConfig | None] = None
 
@@ -277,6 +344,7 @@ class DataConfigFactory(abc.ABC):
             self.base_config or DataConfig(),
             repo_id=repo_id,
             asset_id=asset_id,
+            episodes=self.episodes,
             norm_stats=self._load_norm_stats(epath.Path(self.assets.assets_dir or assets_dirs), asset_id),
             use_quantile_norm=model_config.model_type != ModelType.PI0,
         )
@@ -560,6 +628,9 @@ class LeRobotDuoTacDataConfig1Camera(DataConfigFactory):
     """LeRobot data pipeline for single-camera DuoTac-VLA training."""
     # If provided, will be injected into the input data if the "prompt" key is not present.
     default_prompt: str | None = None
+    # Control experiment: retain tactile tokens but supply raw zero forces in
+    # the shared training/serving pipeline, before baseline normalization.
+    zero_tactile_force: bool = False
     # 单条手臂的动作维度（默认 7 关节 + 1 夹爪）。真实动作维度 = 该值 × 模型配置的臂数，
     # 用于裁剪输出动作和生成 delta mask。非 7+1 构型在这里改。
     action_dim_per_arm: int = 8
@@ -603,13 +674,19 @@ class LeRobotDuoTacDataConfig1Camera(DataConfigFactory):
         ):
             duotac_inputs.append(heading)
         duotac_inputs.append(duotac_policy_1_camera.DuoTacInputs(model_type=model_config.model_type))
-        # Pi0Config.tactile_drop_proximity alone controls proximity removal. Recompute norm stats after changes.
-        if getattr(model_config, "tactile_drop_proximity", False):
+        if selection := _select_tactile_channels(model_config):
+            duotac_inputs.append(selection)
+        if self.zero_tactile_force:
+            if (
+                not isinstance(model_config, pi0_config.Pi0Config)
+                or not model_config.use_dynamic_route
+                or model_config.use_future_tactile_prediction
+            ):
+                raise ValueError("Zero-force control requires tactile tokens enabled and future prediction disabled")
             duotac_inputs.append(
-                _transforms.DropTactileProximity(
-                    num_arms=num_arms,
-                    num_fingers=getattr(model_config, "tactile_num_fingers", 5),
-                    raw_per_finger_dim=4,
+                _transforms.ZeroTactileForces(
+                    history_len=model_config.dynamic_history_len,
+                    tactile_dim=model_config.tactile_dim,
                 )
             )
         data_transforms = _transforms.Group(
@@ -635,22 +712,14 @@ class LeRobotDuoTacDataConfig1Camera(DataConfigFactory):
         )
 
         model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
-
-        # Add tactile sequence splitting after Normalize.
-        base = self.base_config or DataConfig()
-        model_transforms = model_transforms.push(
-            inputs=[
-                _transforms.SelectDynamicTactileHistory(
-                    dynamic_history_len=max(base.dynamic_history_len, 1),
-                )
-            ],
-        )
+        base = self.create_base_config(assets_dirs, model_config)
 
         return dataclasses.replace(
-            self.create_base_config(assets_dirs, model_config),
+            base,
             repack_transforms=self.repack_transforms,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+            norm_stats=_slice_tactile_norm_stats(base.norm_stats, model_config),
         )
 
 @dataclasses.dataclass(frozen=True)
@@ -689,15 +758,8 @@ class LeRobotDuoTacDataConfig3Camera(DataConfigFactory):
         duotac_inputs: list[_transforms.DataTransformFn] = [
             duotac_policy_3_camera.DuoTacInputs(model_type=model_config.model_type),
         ]
-        # Pi0Config.tactile_drop_proximity alone controls proximity removal. Recompute norm stats after changes.
-        if getattr(model_config, "tactile_drop_proximity", False):
-            duotac_inputs.append(
-                _transforms.DropTactileProximity(
-                    num_arms=num_arms,
-                    num_fingers=getattr(model_config, "tactile_num_fingers", 5),
-                    raw_per_finger_dim=4,
-                )
-            )
+        if selection := _select_tactile_channels(model_config):
+            duotac_inputs.append(selection)
         data_transforms = _transforms.Group(
             inputs=duotac_inputs,
             outputs=[duotac_policy_3_camera.DuoTacOutputs(action_dim=robot_action_dim)],
@@ -706,13 +768,15 @@ class LeRobotDuoTacDataConfig3Camera(DataConfigFactory):
         # Model transforms include things like tokenizing the prompt and action targets
         # You do not need to change anything here for your own dataset.
         model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+        base = self.create_base_config(assets_dirs, model_config)
 
         # We return all data transforms for training and inference. No need to change anything here.
         return dataclasses.replace(
-            self.create_base_config(assets_dirs, model_config),
+            base,
             repack_transforms=self.repack_transforms,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+            norm_stats=_slice_tactile_norm_stats(base.norm_stats, model_config),
         )
 
 @dataclasses.dataclass(frozen=True)
@@ -809,99 +873,64 @@ class TrainConfig:
             raise ValueError("Cannot resume and overwrite at the same time.")
 
 
-# ===== Stage-aware gate calibration for four target datasets (all frames, 2026-07-19) =====
-# All values use the training q01-q99 quantile-normalized space (Normalize._normalize_quantile:
-# (x - q01) / (q99 - q01 + 1e-6) * 2 - 1, identical for state and tactile):
-#   static_route_activation_threshold -- OPEN/PRE_CONTACT boundary in normalized gripper state;
-#   dynamic_route_contact_baseline -- per-dimension tactile median over OPEN-stage frames
-#       (the full 20-dimensional no-contact rest value). Normalization maps dimensions resting
-#       near q01 to -1, but rest points differ by dimension, so subtracting the baseline is
-#       necessary to measure contact. Raw proximity rest is nonzero, so it must be measured;
-#   dynamic_route_activation_threshold -- PRE_CONTACT/CONTACT boundary over the primary three fingers
-#       (thumb/index/middle, dynamic_route_contact_fingers=(0, 1, 2)). The model compares it with the peak
-#       per-frame RMS over history. Select it in the gap between the OPEN-stage noise range
-#       (p95-p99) and the main CONTACT-stage distribution. Gate switches were also verified
-#       per episode (p90 <= 8, without chatter).
-# Recalibrate these values after recomputing normalization statistics.
-_SHAKE_3_BOTTLES_STAGE_AWARE_GATE = dict(
-    static_route_activation_threshold=0.015,
-    # Closed frames are almost always in contact while shaking: all-frame valley=0.50 (sig 0.95), insensitive in 0.4-0.6.
-    dynamic_route_activation_threshold=0.50,
-    dynamic_route_contact_baseline=(
-        -0.995, -0.322, -1.0, -1.0, 0.888, -0.543, -1.0, -1.0, 0.936, 0.176,
-        -1.0, -1.0, 0.201, -0.041, -1.0, -1.0, -0.759, -0.24, -1.0, -1.0,
-    ),
+# Shake_3_Bottles has 150 episodes. Every 10th episode starting at 5 is held out
+# (15 episodes). The architecture-check runs train on the other 135 and are compared
+# only on the holdout. 4000 steps at batch 16 sees 64k samples, about half an epoch.
+_SHAKE_ARCH_EVAL_EPISODES = tuple(range(5, 150, 10))
+_SHAKE_ARCH_TRAIN_EPISODES = tuple(i for i in range(150) if i not in set(_SHAKE_ARCH_EVAL_EPISODES))
+_SHAKE_ARCH_PROMPT = "Shake bottles to check water. Put empty bottles back. Put the water bottle on the scale."
+_SHAKE_ARCH_REPACK = _transforms.Group(
+    inputs=[
+        _transforms.RepackTransform(
+            {
+                "images": {
+                    "camera_top": "observation.images.camera_top",
+                },
+                "state": "observation.state",
+                "tactile": "observation.tactile",
+                "actions": "action",
+            }
+        ),
+    ]
 )
-_BLIND_GRASPING_STAGE_AWARE_GATE = dict(
-    static_route_activation_threshold=-0.065,
-    # Open noise on three fingers is very low (p95=0.015); the no-contact/contact gap is wide and insensitive in 0.1-0.3.
-    dynamic_route_activation_threshold=0.15,
-    dynamic_route_contact_baseline=(
-        -0.997, 0.806, -1.0, -1.0, -0.999, -0.221, -1.0, -1.0, 1.001, -0.916,
-        -1.0, -1.0, 1.001, -0.73, -1.0, -1.0, 0.403, -0.016, -0.814, -1.0,
-    ),
-)
-_GRASP_EGG_STAGE_AWARE_GATE = dict(
-    static_route_activation_threshold=-0.73,
-    # Egg contact force is low: place the threshold just above the open-noise upper range (p99=0.104).
-    # With window-peak measurement, 0.105 vs 0.12 gives 80.2% vs 75.1% contact recall and 0.24% false positives for both.
-    dynamic_route_activation_threshold=0.105,
-    dynamic_route_contact_baseline=(
-        -0.867, 0.896, -1.0, -1.0, -0.997, 0.906, -1.0, -1.0, 0.888, 0.26,
-        -1.0, -1.0, 0.944, 0.262, -1.0, -1.0, 0.666, -0.497, -1.0, -0.08,
-    ),
-)
-_UNPLUGGING_STAGE_AWARE_GATE = dict(
-    static_route_activation_threshold=-0.687,
-    # Open p99=0.304 and the main contact distribution is >0.39; use 0.25 (1.5% open false positives).
-    dynamic_route_activation_threshold=0.25,
-    dynamic_route_contact_baseline=(
-        -0.764, 0.749, -1.0, -1.0, -0.684, 0.543, -1.0, -0.972, 0.262, 0.731,
-        -1.0, -1.0, 0.334, 0.933, -1.0, -1.0, 0.341, -0.186, -1.0, -1.0,
-    ),
+_SHAKE_ARCH_ASSETS = AssetsConfig(
+    assets_dir="./assets/duotac_vla_shake_3_bottles",
+    asset_id="VTLA/Shake_3_Bottles",
 )
 
-# ===== wbc_pick（EVT2 双臂全身）的门控参数 =====
-# 在 evt2/Pick 全部 221 个 episode / 80517 帧上离线标定（2026-08-21），归一化空间与训练一致
-# （assets/wbc_pick/evt2/Pick/norm_stats.json 的 q01-q99，且 state 已做朝向规范化）。
-# 上面四组单臂参数与任务、传感器批次、归一化统计量强相关，既不能挪用到本任务，
-# 两条臂之间也不能互相镜像，所以逐臂独立标定。
-#
-# 与单夹爪构型的三点差别：
-#   1) EVT2 没有单一的夹爪开合标量。闭合信号取每手末端执行器全部 6 维的均值
-#      （state[29:35] / state[35:41]），不做人为挑选。闭合直方图的谷显著度为 0.52 / 0.83；
-#      按双峰清晰度筛子集（如只取 EE 内序号 3、4）能到 0.82 / 0.95，但 OPEN 阶段占比几乎
-#      不变（30.9%/53.0% vs 30.9%/52.6%），DYNAMIC 路由更是完全不受影响（它不看闭合信号），
-#      不值得为此引入一个只在本数据集上验证过的维度选择。
-#   2) 右手 0 号手指的触觉（tactile dim 20-23）全程恒为零 —— 传感器损坏或未接入，
-#      因此右臂的接触判据跳过它，改用手指 (1, 2, 3)。修好传感器重采后需要重标。
-#   3) 两条路由的判据互相独立：STATIC 只看闭合信号，DYNAMIC 只看触觉 RMS。
-#      DYNAMIC 不再串联「已闭合」这一条件 —— 实测它对精确率零贡献（99.3% vs 99.4%），
-#      却让召回从 95.9% 掉到 72.8%（臂0）、99.5% 掉到 59.1%（臂1）。代价是两条路由的
-#      开关不互相嵌套：接触帧的闭合信号一直延伸到归一化下界 -1，所以存在 DYNAMIC 已打开
-#      而 STATIC 仍关闭的帧（臂0 约 11%、臂1 约 28%）。
-#
-# STATIC 阈值取闭合信号直方图的自然谷底（它定义 OPEN/PRE_CONTACT 边界，本就该在接触之前
-# 触发，不该用接触指标去优化）；DYNAMIC 阈值以物理接触（该臂参与手指三轴力绝对值之和 > 1.0）
-# 为真值最大化 F1。155/66 的 episode 留出集验证：
-#   臂0  DYNAMIC 验证 精确率  97.3%  召回 99.3%  F1 98.3%   门控切换/episode p50=1 p90=3
-#   臂1  DYNAMIC 验证 精确率 100.0%  召回 92.1%  F1 95.9%   门控切换/episode p50=1 p90=5
-#   STATIC 的 OPEN 阶段占比：臂0 30.9%、臂1 52.6%
-# 重算归一化统计量后需要重新标定。
-_WBC_PICK_STAGE_AWARE_GATE = dict(
-    stage_aware_gating_enabled=True,
-    stage_state_index=((29, 30, 31, 32, 33, 34), (35, 36, 37, 38, 39, 40)),
-    dynamic_route_contact_fingers=((0, 1, 2), (1, 2, 3)),
-    static_route_activation_threshold=(-0.517, 0.025),
-    dynamic_route_activation_threshold=(0.08, 0.08),
-    # 每臂 20 维、按臂优先拼接；OPEN 阶段各维中位数。右手 0 号手指四维恒为 -1 即传感器失效。
-    dynamic_route_contact_baseline=(
-        0.918, -0.593, -1, -1, -0.688, -0.055, -1, -1, -0.655, 0.419,
-        -1, -1, -0.038, 0.266, -1, -1, -0.751, 0.766, -1, -1,
-        -1, -1, -1, -1, 0.69, -0.053, -1, -1, 0.782, 0.389,
-        -1, -1, 0.669, 0.609, -1, -1, 0.757, 0.572, -1, -1,
-    ),
-)
+
+def _shake_arch_config(name: str, tactile_mode: TactileMode) -> TrainConfig:
+    """Pi0.5 LoRA fine-tune. The prompt is the official Pi0.5 format."""
+    return TrainConfig(
+        name=name,
+        project_name="duotac-arch-check",
+        model=duotac_vla_config.DuoTacVLAConfig(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            tactile_mode=tactile_mode,
+            dynamic_history_len=1,
+            predict_future_tactile=False,
+        ),
+        data=LeRobotDuoTacDataConfig1Camera(
+            repo_id=_private_dataset("Shake_3_Bottles", namespace="VTLA"),
+            default_prompt=_SHAKE_ARCH_PROMPT,
+            assets=_SHAKE_ARCH_ASSETS,
+            episodes=_SHAKE_ARCH_TRAIN_EPISODES,
+            base_config=DataConfig(dynamic_history_len=1),
+            repack_transforms=_SHAKE_ARCH_REPACK,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_workers=4,
+        batch_size=16,
+        num_train_steps=4_000,
+        save_interval=2_000,
+        keep_period=2_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+    )
 
 
 # Use `get_config` if you need to get a config by name in your code.
@@ -1279,12 +1308,6 @@ _CONFIGS = [
         num_train_steps=20_000,
     ),
     # ============================================= Find the water-filled bottle among three =============================================
-    # ---- Stage-aware gate calibration in normalized space (all dataset frames, 2026-07-19) ----
-    #   static_route_activation_threshold -- OPEN/PRE_CONTACT boundary from gripper state;
-    #   dynamic_route_contact_baseline -- per-dimension tactile median over OPEN-stage frames;
-    #   dynamic_route_activation_threshold -- PRE_CONTACT/CONTACT boundary from tactile RMS.
-    # Shake_3_Bottles closed frames are almost always in contact while shaking, so use the
-    # all-frame valley ~= 0.45 (between open p95=0.25 and closed p10=0.73), not a closed-frame valley.
     TrainConfig(
         name="duotac_vla_shake_3_bottles",
         project_name="duotac-vla",
@@ -1293,12 +1316,10 @@ _CONFIGS = [
             paligemma_variant="gemma_2b_lora",
             action_expert_variant="gemma_300m_lora",
             tactile_mode=TactileMode.DUAL,
-            tactile_dim=20,
             dynamic_history_len=30,
-            **_SHAKE_3_BOTTLES_STAGE_AWARE_GATE,
         ),
         data=LeRobotDuoTacDataConfig1Camera(
-            repo_id=_private_dataset("Shake_3_Bottles"),
+            repo_id=_private_dataset("Shake_3_Bottles", namespace="VTLA"),
             default_prompt="Shake bottles to check water. Put empty bottles back. Put the water bottle on the scale.",
             base_config=DataConfig(
                 dynamic_history_len=30,
@@ -1327,6 +1348,55 @@ _CONFIGS = [
         ).get_freeze_filter(),
         ema_decay=None,
     ),
+    # Pi0.5 LoRA fine-tune of shake_3_bottles. The prompt is Task and State only.
+    TrainConfig(
+        name="duotac_vla_shake_3_bottles_prompt",
+        project_name="duotac-vla",
+        model=duotac_vla_config.DuoTacVLAConfig(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            tactile_mode=TactileMode.NONE,
+            dynamic_history_len=1,
+            predict_future_tactile=False,
+        ),
+        data=LeRobotDuoTacDataConfig1Camera(
+            repo_id=_private_dataset("Shake_3_Bottles", namespace="VTLA"),
+            default_prompt="Shake bottles to check water. Put empty bottles back. Put the water bottle on the scale.",
+            assets=AssetsConfig(
+                assets_dir="./assets/duotac_vla_shake_3_bottles",
+                asset_id="VTLA/Shake_3_Bottles",
+            ),
+            base_config=DataConfig(
+                dynamic_history_len=1,
+            ),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "camera_top": "observation.images.camera_top",
+                            },
+                            "state": "observation.state",
+                            "tactile": "observation.tactile",
+                            "actions": "action",
+                        }
+                    ),
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_workers=8,
+        batch_size=32,
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+    # ============================================= Architecture check =============================================
+    _shake_arch_config("duotac_arch_shake_notactile", TactileMode.NONE),
+    _shake_arch_config("duotac_arch_shake_prompt", TactileMode.NONE),
     # ============================================= Blindly grasp a tennis ball from a cabinet =============================================
     TrainConfig(
         name="duotac_vla_blind_grasping",
@@ -1336,9 +1406,7 @@ _CONFIGS = [
             paligemma_variant="gemma_2b_lora",
             action_expert_variant="gemma_300m_lora",
             tactile_mode=TactileMode.DUAL,
-            tactile_dim=20,
             dynamic_history_len=30,
-            **_BLIND_GRASPING_STAGE_AWARE_GATE,
         ),
         data=LeRobotDuoTacDataConfig1Camera(
             repo_id=_private_dataset("Blind_Grasping"),
@@ -1380,9 +1448,7 @@ _CONFIGS = [
             paligemma_variant="gemma_2b_lora",
             action_expert_variant="gemma_300m_lora",
             tactile_mode=TactileMode.DUAL,
-            tactile_dim=20,
             dynamic_history_len=30,
-            **_GRASP_EGG_STAGE_AWARE_GATE,
         ),
         data=LeRobotDuoTacDataConfig1Camera(
             repo_id=_private_dataset("Grasp_Egg"),
@@ -1424,9 +1490,7 @@ _CONFIGS = [
             paligemma_variant="gemma_2b_lora",
             action_expert_variant="gemma_300m_lora",
             tactile_mode=TactileMode.DUAL,
-            tactile_dim=20,
             dynamic_history_len=30,
-            **_UNPLUGGING_STAGE_AWARE_GATE,
         ),
         data=LeRobotDuoTacDataConfig1Camera(
             repo_id=_private_dataset("Unplugging"),
@@ -1459,6 +1523,385 @@ _CONFIGS = [
         ema_decay=None,
     ),
 
+    # ============================================= square =============================================
+    # Match square_encoder_H30: [t-29, t-28, ..., t-1, t].
+    # Per-finger 90-D force history -> shared MLP -> one token per finger.
+    # The next-frame tactile target is off.
+    TrainConfig(
+        name="square_encoder",
+        project_name="square",
+        model=duotac_vla_config.DuoTacVLAConfig(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            tactile_mode=TactileMode.DUAL,
+            dynamic_history_len=30,
+            dynamic_history_stride=1,
+            predict_future_tactile=False,
+        ),
+        data=LeRobotDuoTacDataConfig1Camera(
+            repo_id=_private_dataset("square", namespace="VTLA"),
+            default_prompt="Pick up the blue square block and insert it into the gray square hole.",
+            base_config=DataConfig(
+                dynamic_history_len=30,
+                dynamic_history_stride=1,
+            ),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "camera_top": "observation.images.camera_top",
+                            },
+                            "state": "observation.state",
+                            "tactile": "observation.tactile",
+                            "actions": "action",
+                        }
+                    ),
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_workers=8,
+        batch_size=32,
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+
+    # ============================================= 擦白板 =============================================
+    TrainConfig(
+        name="whiteboard_encoder",
+        project_name="whiteboard",
+        model=duotac_vla_config.DuoTacVLAConfig(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            tactile_mode=TactileMode.DUAL,
+            dynamic_history_len=11,
+            dynamic_history_stride=5,
+            predict_future_tactile=False,
+        ),
+        data=LeRobotDuoTacDataConfig1Camera(
+            repo_id=_private_dataset("whiteboard", namespace="VTLA"),
+            default_prompt="Pick up the blue eraser, erase the writing on the whiteboard, and place the eraser back beside the whiteboard.",
+            base_config=DataConfig(
+                dynamic_history_len=11,
+                dynamic_history_stride=5,
+            ),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "camera_top": "observation.images.camera_top",
+                            },
+                            "state": "observation.state",
+                            "tactile": "observation.tactile",
+                            "actions": "action",
+                        }
+                    ),
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_workers=8,
+        batch_size=32,
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+
+    # ============================================= egg =============================================
+    # Sparse tactile history: [t-50, t-45, ..., t], independent of square_encoder.
+    # VTLA/egg is the scale-to-pink-plate task, distinct from VTLA/Grasp_Egg.
+    TrainConfig(
+        name="egg_encoder",
+        project_name="egg",
+        model=duotac_vla_config.DuoTacVLAConfig(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            tactile_mode=TactileMode.DUAL,
+            dynamic_history_len=11,
+            dynamic_history_stride=5,
+            predict_future_tactile=False,
+        ),
+        data=LeRobotDuoTacDataConfig1Camera(
+            repo_id=_private_dataset("egg", namespace="VTLA"),
+            default_prompt="Pick up the egg from the scale and place it into the pink plate.",
+            base_config=DataConfig(
+                dynamic_history_len=11,
+                dynamic_history_stride=5,
+            ),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "camera_top": "observation.images.camera_top",
+                            },
+                            "state": "observation.state",
+                            "tactile": "observation.tactile",
+                            "actions": "action",
+                        }
+                    ),
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_workers=8,
+        batch_size=32,
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+
+    # Matched egg_encoder control: identical three-token model and history
+    # sampling, but every force window is replaced with raw zeros in BOTH
+    # training and serving. Reuse baseline stats; do not recompute zero stats.
+    TrainConfig(
+        name="egg_encoder_zero_force",
+        project_name="egg",
+        model=duotac_vla_config.DuoTacVLAConfig(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            tactile_mode=TactileMode.DUAL,
+            dynamic_history_len=11,
+            dynamic_history_stride=5,
+            predict_future_tactile=False,
+        ),
+        data=LeRobotDuoTacDataConfig1Camera(
+            repo_id=_private_dataset("egg", namespace="VTLA"),
+            default_prompt="Pick up the egg from the scale and place it into the pink plate.",
+            zero_tactile_force=True,
+            assets=AssetsConfig(assets_dir="./assets/egg_encoder", asset_id="VTLA/egg"),
+            base_config=DataConfig(
+                dynamic_history_len=11,
+                dynamic_history_stride=5,
+            ),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "camera_top": "observation.images.camera_top",
+                            },
+                            "state": "observation.state",
+                            "tactile": "observation.tactile",
+                            "actions": "action",
+                        }
+                    ),
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_workers=8,
+        batch_size=32,
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+
+    # Egg-only experiment: fully share the history encoder with noisy future
+    # force inputs. History [-50:5:0], future [5:5:55], each [11,9].
+    TrainConfig(
+        name="egg_encoder_future",
+        project_name="egg",
+        model=duotac_vla_config.DuoTacVLAConfig(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            tactile_mode=TactileMode.DUAL,
+            dynamic_history_len=11,
+            dynamic_history_stride=5,
+            predict_future_tactile=True,
+            future_tactile_prediction_mode="force_flow",
+            future_tactile_loss_weight=0.01,
+        ),
+        data=LeRobotDuoTacDataConfig1Camera(
+            repo_id=_private_dataset("egg", namespace="VTLA"),
+            default_prompt="Pick up the egg from the scale and place it into the pink plate.",
+            # Keep the baseline training normalization fixed for comparison.
+            assets=AssetsConfig(assets_dir="./assets/egg_encoder", asset_id="VTLA/egg"),
+            base_config=DataConfig(dynamic_history_len=11, dynamic_history_stride=5),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "camera_top": "observation.images.camera_top",
+                            },
+                            "state": "observation.state",
+                            "tactile": "observation.tactile",
+                            "tactile_is_pad": "observation.tactile_is_pad",
+                            "actions": "action",
+                        }
+                    ),
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_workers=8,
+        batch_size=32,
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+
+    # ============================================= Four single-arm tasks, one LeRobot dataset =============================================
+    # /home/ps/dataset/VTLA/Tactile_Mix
+    # 562 episodes / 403051 frames. Each frame keeps its source task via task_index.
+    TrainConfig(
+        name="duotac_vla_tactile_mix",
+        project_name="duotac-vla",
+        model=duotac_vla_config.DuoTacVLAConfig(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            tactile_mode=TactileMode.DUAL,
+            dynamic_history_len=30,
+        ),
+        data=LeRobotDuoTacDataConfig1Camera(
+            repo_id=_private_dataset("Tactile_Mix", namespace="VTLA"),
+            base_config=DataConfig(
+                dynamic_history_len=30,
+                prompt_from_task=True,
+            ),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "camera_top": "observation.images.camera_top",
+                            },
+                            "state": "observation.state",
+                            "tactile": "observation.tactile",
+                            "actions": "action",
+                            "prompt": "prompt",
+                        }
+                    ),
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_workers=8,
+        batch_size=32,
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+
+    # ============================================= Stage 2: single-task fine-tune from the mix run =============================================
+    # duotac_vla_tactile_mix/stage1 finished 20_000 steps; the last saved weights are step 19999.
+    # Keep the mix quantile stats so state, action, and tactile stay in the encoder's training space.
+    # resume stays False: this is a new run with a fresh optimizer, not a continuation of stage 1.
+    TrainConfig(
+        name="duotac_vla_shake_3_bottles_from_mix",
+        project_name="duotac-vla",
+        model=duotac_vla_config.DuoTacVLAConfig(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            tactile_mode=TactileMode.DUAL,
+            dynamic_history_len=30,
+        ),
+        data=LeRobotDuoTacDataConfig1Camera(
+            repo_id=_private_dataset("Shake_3_Bottles", namespace="VTLA"),
+            default_prompt="Shake bottles to check water. Put empty bottles back. Put the water bottle on the scale.",
+            assets=AssetsConfig(
+                assets_dir="./assets/duotac_vla_tactile_mix",
+                asset_id="VTLA/Tactile_Mix",
+            ),
+            base_config=DataConfig(
+                dynamic_history_len=30,
+            ),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "camera_top": "observation.images.camera_top",
+                            },
+                            "state": "observation.state",
+                            "tactile": "observation.tactile",
+                            "actions": "action",
+                        }
+                    ),
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "./checkpoints/duotac_vla_tactile_mix/stage1/19999/params"
+        ),
+        num_workers=8,
+        batch_size=32,
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+    TrainConfig(
+        name="duotac_vla_blind_grasping_from_mix",
+        project_name="duotac-vla",
+        model=duotac_vla_config.DuoTacVLAConfig(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            tactile_mode=TactileMode.DUAL,
+            dynamic_history_len=30,
+        ),
+        data=LeRobotDuoTacDataConfig1Camera(
+            repo_id=_private_dataset("Blind_Grasping", namespace="VTLA"),
+            default_prompt="Pick up the tennis ball from the cabinet and place it into the basket.",
+            assets=AssetsConfig(
+                assets_dir="./assets/duotac_vla_tactile_mix",
+                asset_id="VTLA/Tactile_Mix",
+            ),
+            base_config=DataConfig(
+                dynamic_history_len=30,
+            ),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "camera_top": "observation.images.camera_top",
+                            },
+                            "state": "observation.state",
+                            "tactile": "observation.tactile",
+                            "actions": "action",
+                        }
+                    ),
+                ]
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "./checkpoints/duotac_vla_tactile_mix/stage1/19999/params"
+        ),
+        num_workers=8,
+        batch_size=32,
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+
     # ============================================= WBC =============================================
     TrainConfig(
         name="wbc_pick",
@@ -1471,15 +1914,11 @@ _CONFIGS = [
             # EVT2 全身构型：state / action 都是 47 维，本身就大于默认的 32，
             # 不存在 padding，_robot_action_dim 会让输出保留全部 47 维。
             action_dim=47,
-            # 双臂：每臂 5 指 × 4 维 = 20 维，按臂优先拼接成 40 维。
+            # 双手各保留拇指、食指、中指的 Fx Fy Fz。每只手 3 个 token，共 6 个。
             tactile_num_arms=2,
-            tactile_dim=40,
-            # prompt 要写 47 维 state + 40 维触觉的离散 bin，实测最长 345 token，
-            # 超过 pi05 默认的 200 会把触觉段整段截掉。384 留出约 39 token 余量。
-            # 单臂 8 维 state + 20 维触觉最长约 135 token，沿用默认 200 即可。
+            # 47 维离散 state 写进官方 Pi0.5 prompt。384 给这段文本留出余量。
             max_token_len=384,
             dynamic_history_len=30,
-            **_WBC_PICK_STAGE_AWARE_GATE,
         ),
         data=LeRobotDuoTacDataConfig1Camera(
             # /home/ps/dataset/evt2/Pick

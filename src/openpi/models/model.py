@@ -96,6 +96,10 @@ class Observation(Generic[ArrayT]):
     # ===== Tactile signal (normalized to [-1, 1]) =====
     # tactile: at.Float[ArrayT, "*b t f d"] | None = None
     tactile: at.Float[ArrayT, "..."] | None = None
+    # Future tactile targets. Only the auxiliary training branch may read them.
+    future_tactile: at.Float[ArrayT, "..."] | None = None
+    # True where a future tactile sample is real (not episode-tail padding).
+    future_tactile_mask: at.Bool[ArrayT, "..."] | None = None
 
     # Tokenized prompt.
     tokenized_prompt: at.Int[ArrayT, "*b l"] | None = None
@@ -161,6 +165,8 @@ class Observation(Generic[ArrayT]):
             image_masks=data["image_mask"],
             state=data["state"],
             tactile=data.get("tactile"),
+            future_tactile=data.get("future_tactile"),
+            future_tactile_mask=data.get("future_tactile_mask"),
             tokenized_prompt=data.get("tokenized_prompt"),
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
             token_ar_mask=data.get("token_ar_mask"),
@@ -241,6 +247,8 @@ def preprocess_observation(
         image_masks=out_masks,
         state=observation.state,
         tactile=observation.tactile,
+        future_tactile=observation.future_tactile,
+        future_tactile_mask=observation.future_tactile_mask,
         tokenized_prompt=observation.tokenized_prompt,
         tokenized_prompt_mask=observation.tokenized_prompt_mask,
         token_ar_mask=observation.token_ar_mask,

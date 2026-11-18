@@ -249,7 +249,6 @@ class AbsoluteActions(DataTransformFn):
 class TokenizePrompt(DataTransformFn):
     tokenizer: _tokenizer.PaligemmaTokenizer
     discrete_state_input: bool = False
-    use_static_tactile_route: bool = False
 
     def __call__(self, data: DataDict) -> DataDict:
         if (prompt := data.pop("prompt", None)) is None:
@@ -261,16 +260,10 @@ class TokenizePrompt(DataTransformFn):
         else:
             state = None
 
-        if self.use_static_tactile_route:
-            if (tactile := data.get("tactile", None)) is None:
-                raise ValueError("Tactile is required when use_static_tactile_route=True.")
-        else:
-            tactile = None
-
         if not isinstance(prompt, str):
             prompt = prompt.item()
 
-        tokens, token_masks = self.tokenizer.tokenize(prompt, state, tactile)
+        tokens, token_masks = self.tokenizer.tokenize(prompt, state)
         return {**data, "tokenized_prompt": tokens, "tokenized_prompt_mask": token_masks}
 
 
@@ -343,6 +336,51 @@ class PadStatesAndActions(DataTransformFn):
         if "actions" in data:
             data["actions"] = pad_to_dim(data["actions"], self.model_action_dim, axis=-1)
         return data
+
+@dataclasses.dataclass(frozen=True)
+class SelectTactileChannels(DataTransformFn):
+    """Keep a subset of the raw tactile vector.
+
+    Dataset order is arm-major and finger-major, with Fx, Fy, Fz, proximity
+    inside each finger. ``indices`` lists the positions that remain, in the
+    order the model expects. This runs before Normalize.
+    """
+
+    indices: tuple[int, ...]
+    raw_dim: int
+
+    def __call__(self, data: DataDict) -> DataDict:
+        if "tactile" not in data:
+            return data
+        tac = np.asarray(data["tactile"], dtype=np.float32)
+        if tac.shape[-1] == len(self.indices):
+            return data
+        if tac.shape[-1] != self.raw_dim:
+            raise ValueError(
+                f"SelectTactileChannels: expected last dimension {self.raw_dim} or "
+                f"{len(self.indices)}, got {tac.shape[-1]}"
+            )
+        data["tactile"] = tac[..., list(self.indices)]
+        return data
+
+
+@dataclasses.dataclass(frozen=True)
+class ZeroTactileForces(DataTransformFn):
+    """Supply a fixed raw-zero force history before Normalize.
+
+    Used by the zero-force control experiment in both training and serving.
+    Keep the configured history and channel shape even if the client omits
+    tactile input, so the model still receives all tactile tokens. Raw zero
+    generally becomes a nonzero constant after baseline normalization.
+    """
+
+    history_len: int
+    tactile_dim: int
+
+    def __call__(self, data: DataDict) -> DataDict:
+        data["tactile"] = np.zeros((self.history_len, self.tactile_dim), dtype=np.float32)
+        return data
+
 
 @dataclasses.dataclass(frozen=True)
 class DropTactileProximity(DataTransformFn):
@@ -446,8 +484,17 @@ class Evt2HeadingCanonicalize(DataTransformFn):
 
 @dataclasses.dataclass(frozen=True)
 class SelectDynamicTactileHistory(DataTransformFn):
-    """Select the normalized tactile history consumed by the dynamic route."""
+    """Split normalized tactile frames into causal history and future training targets.
+
+    The loader provides causal history followed by K configured future samples.
+    Only the first H samples remain in tactile and can condition actions. The
+    final K frames are stored separately for the auxiliary training objective.
+    """
     dynamic_history_len: int = 1
+    future_horizon: int = 0
+    # Force-flow policies accept history alone at inference; compute_loss still
+    # requires separate future targets during training.
+    allow_history_only: bool = False
 
     def __call__(self, data: DataDict) -> DataDict:
         if "tactile" not in data:
@@ -461,8 +508,24 @@ class SelectDynamicTactileHistory(DataTransformFn):
 
         # Training mode.
         h = self.dynamic_history_len
+        required = h + self.future_horizon
+        if self.allow_history_only and tactile.shape[0] == h:
+            data["tactile"] = tactile[0] if h == 1 else tactile
+            return data
+        if tactile.shape[0] < required:
+            raise ValueError(
+                f"Expected at least {required} tactile frames "
+                f"(history={h}, future={self.future_horizon}), got {tactile.shape[0]}"
+            )
 
         data["tactile"] = tactile[:h]
+        if self.future_horizon > 0:
+            data["future_tactile"] = tactile[h:required]
+            if self.allow_history_only:
+                padding = np.asarray(data.pop("tactile_is_pad", np.zeros(tactile.shape[0], dtype=bool)))
+                if padding.shape != (tactile.shape[0],):
+                    raise ValueError("Tactile padding mask must match the queried tactile sequence")
+                data["future_tactile_mask"] = ~padding[h:required]
 
         # Remove the history dimension when the history length is one.
         if h == 1:

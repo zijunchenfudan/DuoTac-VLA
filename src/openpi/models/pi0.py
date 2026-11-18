@@ -62,26 +62,17 @@ def posemb_sincos(
     )
     return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
 
-def dynamic_posemb_sincos(positions, embedding_dim, *,
-                         min_period=2 * jnp.pi, max_period=10000.0):
-    if embedding_dim % 2 != 0:
-        raise ValueError(f"temporal PE embedding_dim ({embedding_dim}) must be even")
-    positions = jnp.asarray(positions, dtype=jnp.float32)
-    fraction = jnp.linspace(0.0, 1.0, embedding_dim // 2)
-    period = min_period * (max_period / min_period) ** fraction
-    sinusoid_input = positions[:, None] / period[None, :] * 2 * jnp.pi
-    return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
-
-
 class DynamicTactileEncoder(nnx.Module):
-    """Extract per-finger short-horizon contact dynamics for low-level control.
+    """Map each finger's tactile history to one action-expert token.
 
-    Input:
-        [B, history_len, num_fingers, per_finger_dim] -> [B, F, target_width]
+    Input is ``[B, H, F, D]``, ordered oldest to newest. Each finger's ``H * D``
+    values go through a shared MLP, then its own identity embedding is added.
+    DuoTac keeps thumb, index, and middle finger force, so a single arm is
+    ``F=3``, ``D=3`` (Fx, Fy, Fz).
 
-    双臂时 num_fingers 传入的是「所有手臂的手指总数」（臂数 × 每臂手指数，例如 2×5=10），
-    输入按臂优先顺序展平为 F 个 token。finger_identity_emb 因此为每个 (臂, 手指) 组合
-    学到独立的身份向量，模型可以区分左手拇指与右手拇指。
+    Dual-arm inputs are flattened arm-major, and ``num_fingers`` is the total
+    across arms. The identity table therefore distinguishes a left thumb from
+    a right thumb.
     """
 
     def __init__(
@@ -89,114 +80,78 @@ class DynamicTactileEncoder(nnx.Module):
         per_finger_dim: int,
         hidden_dim: int,
         target_width: int,
-        num_fingers: int = 5,
+        num_fingers: int = 3,
         *,
-        has_history: bool = False,
+        history_len: int = 1,
+        history_stride: int = 1,
         rngs: nnx.Rngs,
     ):
-        self.has_history = has_history
+        if history_len < 1:
+            raise ValueError(f"history_len must be >= 1, got {history_len}")
+        if history_stride < 1:
+            raise ValueError(f"history_stride must be >= 1, got {history_stride}")
         self.target_width = target_width
         self.num_fingers = num_fingers
+        self.per_finger_dim = per_finger_dim
+        self.history_len = history_len
+        self.history_stride = history_stride
 
-        # per-finger MLP: per_finger_dim → hidden → target_width
-        self.input_norm = nnx.LayerNorm(per_finger_dim, rngs=rngs)
-        self.linear_in = nnx.Linear(per_finger_dim, hidden_dim, rngs=rngs)
+        self.linear_in = nnx.Linear(history_len * per_finger_dim, hidden_dim, rngs=rngs)
         self.linear_out = nnx.Linear(hidden_dim, target_width, rngs=rngs)
-
-        # Each finger has an independent target_width-dimensional embedding.
         self.finger_identity_emb = nnx.Embed(
-            num_embeddings=num_fingers, features=target_width, rngs=rngs,
+            num_embeddings=num_fingers,
+            features=target_width,
+            rngs=rngs,
         )
 
-        if has_history:
-            self.qk_norm = nnx.LayerNorm(target_width, rngs=rngs)
-            self.temporal_query_proj = nnx.Linear(
-                target_width, target_width, use_bias=False, rngs=rngs
-            )
-            self.temporal_key = nnx.Linear(
-                target_width, target_width, use_bias=False, rngs=rngs
-            )
-            self.temporal_value = nnx.Linear(
-                target_width, target_width, use_bias=False, rngs=rngs
-            )
-            # Zero-init residual: training starts as identity (no history influence)
-            self.temporal_out_proj = nnx.Linear(
-                target_width, target_width, use_bias=False,
-                kernel_init=nnx.initializers.zeros_init(),
-                rngs=rngs,
-            )
-
-        # --- Output norm (post-residual) ---
-        self.semantic_norm = nnx.LayerNorm(target_width, use_bias=False, rngs=rngs)
-
     def __call__(self, x: jax.Array) -> jax.Array:
-        """x: [B, H, F, D]  (always 4D — caller provides H dim, even if H=1).
-        Returns:  [B, F, target_width]
-
-        Whether tactile tokens participate in attention is decided by the outer Pi0
-        from the gripper state (input_mask). This encoder only creates tokens and does
-        not perform gating.
-        """
+        """x: [B, H, F, D]. Returns [B, F, target_width] using every frame."""
         if x.ndim != 4:
+            raise ValueError(f"DynamicTactileEncoder expects 4D input [B, H, F, D], got ndim={x.ndim}.")
+        batch_size, history, num_fingers, per_finger_dim = x.shape
+        if history != self.history_len:
             raise ValueError(
-                f"DynamicTactileEncoder expects 4D input [B, H, F, D], got ndim={x.ndim}. "
-                f"For single-frame, pass [B, 1, F, D]."
+                f"Expected H={self.history_len} tactile samples at stride={self.history_stride} "
+                f"dataset frames ordered oldest to newest, got {history}. "
+                "At inference, supply a history buffer and left-pad episode starts with the first frame."
             )
-        B, H, F, D = x.shape
-        if F != self.num_fingers:
-            raise ValueError(f"Expected F={self.num_fingers} fingers, got {F}")
+        if num_fingers != self.num_fingers:
+            raise ValueError(f"Expected F={self.num_fingers} fingers, got {num_fingers}")
+        if per_finger_dim != self.per_finger_dim:
+            raise ValueError(f"Expected D={self.per_finger_dim} channels, got {per_finger_dim}")
 
-        token_dtype = self.linear_in.kernel.value.dtype  # follow weight dtype
-
-        # 1. Per-frame, per-finger MLP projection
-        tokens = self._mlp(x.reshape(B * H, F, D))                              # [B*H, F, W]
-        tokens = tokens.reshape(B, H, F, self.target_width)
-
-        # 2. Add finger identity PE
-        finger_ids = jnp.arange(F)
-        finger_pe = self.finger_identity_emb(finger_ids).astype(token_dtype)    # [F, W]
-
-        if not self.has_history:
-            out = tokens[:, 0, :, :] + finger_pe[None, :, :]                   # [B, F, W]
-            return self.semantic_norm(out)
-
-        # Pool each finger's short-horizon contact dynamics with temporal attention.
-        # Add a temporal sinusoidal positional encoding.
-        positions = jnp.arange(H) - (H - 1)
-        time_pe = dynamic_posemb_sincos(positions, self.target_width).astype(token_dtype)
-        tokens = tokens + finger_pe[None, None, :, :] + time_pe[None, :, None, :]
-
-        # 3. Per-finger temporal attention pool
-        tokens_per_finger = tokens.transpose(0, 2, 1, 3).reshape(B * F, H, self.target_width)
-
-        # QK pre-norm (LLaMA-style); V uses raw tokens for signal preservation
-        tokens_normed = self.qk_norm(tokens_per_finger)
-        q = self.temporal_query_proj(tokens_normed[:, -1:, :])                  # [B*F, 1, W]
-        k = self.temporal_key(tokens_normed)                                    # [B*F, H, W]
-        v = self.temporal_value(tokens_per_finger)                              # [B*F, H, W]  (raw)
-
-        scale = jnp.asarray(self.target_width, dtype=jnp.float32) ** 0.5
-        scale = scale.astype(q.dtype)
-        scores = jnp.matmul(q, k.transpose(0, 2, 1)) / scale                    # [B*F, 1, H]
-        attn = jax.nn.softmax(scores, axis=-1)
-        context = jnp.matmul(attn, v)[:, 0, :]                                  # [B*F, W]
-        context = self.temporal_out_proj(context)                               # zero-init: starts at 0
-
-        # 4. Residual: current frame + (gradually learned) history context
-        raw_current = tokens_per_finger[:, -1, :]                               # [B*F, W]
-        pooled = raw_current + context                                          # [B*F, W]
-
-        # 5. Reshape back, post-norm
-        pooled = pooled.reshape(B, F, self.target_width)
-        return self.semantic_norm(pooled)                                       # [B, F, W]
+        # Keep each finger's forces together, with time increasing inside its vector.
+        history_features = x.transpose(0, 2, 1, 3).reshape(batch_size, num_fingers, history * per_finger_dim)
+        tokens = self._mlp(history_features)
+        finger_pe = self.finger_identity_emb(jnp.arange(num_fingers)).astype(tokens.dtype)
+        return tokens + finger_pe[None, :, :]
 
     def _mlp(self, x: jax.Array) -> jax.Array:
-        """x: [..., D] → [..., W]   (D = per_finger_dim)."""
-        x = self.input_norm(x)
+        """x: [..., H * D] → [..., W]."""
         x = self.linear_in(x)
         x = nnx.silu(x)
-        x = self.linear_out(x)
-        return x
+        return self.linear_out(x)
+
+    def encode_frames(self, x: jax.Array) -> jax.Array:
+        """Encode each strided history window from dense [B, T, F, D] inputs.
+
+        Before the first available frame, repeat that frame as episode-start padding.
+        With history_len=1, this is independent single-frame encoding.
+        """
+        if x.ndim != 4:
+            raise ValueError(f"encode_frames expects [B, T, F, D], got {x.shape}")
+        batch_size, time_steps, num_fingers, per_finger_dim = x.shape
+        if self.num_fingers != num_fingers:
+            raise ValueError(f"Expected F={self.num_fingers} fingers, got {num_fingers}")
+        if self.per_finger_dim != per_finger_dim:
+            raise ValueError(f"Expected D={self.per_finger_dim} channels, got {per_finger_dim}")
+        indices = jnp.maximum(
+            jnp.arange(time_steps)[:, None]
+            + jnp.arange(1 - self.history_len, 1)[None, :] * self.history_stride,
+            0,
+        )
+        windows = x[:, indices].reshape(batch_size * time_steps, self.history_len, num_fingers, per_finger_dim)
+        return self(windows).reshape(batch_size, time_steps, num_fingers, self.target_width)
 
 
 class Pi0(_model.BaseModel):
@@ -236,14 +191,12 @@ class Pi0(_model.BaseModel):
             self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
         self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
 
-        # ===== Dynamic tactile encoder initialization =====
-        # DynamicTactileEncoder extracts short-horizon contact dynamics as [B, F, W_ae]
-        # per-finger embeddings used by the Action Expert for action denoising.
+        # Per-finger tactile history tokens for the action expert.
+        # Each arm contributes 3 tokens: thumb, index, and middle, each Fx, Fy, Fz.
         self.tactile_mode = config.tactile_mode
-        pfD = config.tactile_per_finger_dim  # 4
-        nF = config.tactile_total_fingers    # 单臂 5，双臂 10（臂数 × 每臂手指数）
-        hD = config.dynamic_hidden_dim       # 256
-        use_history = config.dynamic_has_history
+        pfD = config.tactile_per_finger_dim
+        nF = config.tactile_total_fingers
+        hD = config.dynamic_hidden_dim
         W_ae = action_expert_config.width
 
         if config.use_dynamic_route:
@@ -252,8 +205,24 @@ class Pi0(_model.BaseModel):
                 hidden_dim=hD,
                 target_width=W_ae,
                 num_fingers=nF,
-                has_history=use_history,
+                history_len=config.dynamic_history_len,
+                history_stride=config.dynamic_history_stride,
                 rngs=rngs,
+            )
+        if config.use_future_force_prediction:
+            # One shared encoder handles clean history and noisy future forces.
+            # Each finger token decodes all H three-axis force velocities.
+            self.future_force_out_proj = nnx.Linear(W_ae, config.dynamic_history_len * pfD, rngs=rngs)
+        elif config.use_future_tactile_prediction:
+            if config.future_tactile_repr_dim > W_ae:
+                raise ValueError(
+                    f"future_tactile_repr_dim ({config.future_tactile_repr_dim}) "
+                    f"cannot exceed Action Expert width ({W_ae})."
+                )
+            # Each action-token hidden state predicts the next tactile latent for every finger.
+            # Finger identity is injected before this shared projection.
+            self.future_tactile_pred_head = nnx.Linear(
+                W_ae, config.future_tactile_repr_dim, rngs=rngs
             )
 
         # This attribute gets automatically set by model.train() and model.eval().
@@ -268,9 +237,9 @@ class Pi0(_model.BaseModel):
 
         The return value is always 4D: [B, H, F, D]. H=1 means current frame only.
 
-        触觉输入按臂优先布局：双臂 40 维 = [臂0 的 20 维, 臂1 的 20 维]，
-        展平后 total_fingers = 臂数 × 每臂手指数，token 顺序为
-        [臂0指0, ..., 臂0指4, 臂1指0, ..., 臂1指4]。
+        触觉输入按臂优先布局。每臂 9 维 = 拇指、食指、中指的 Fx Fy Fz，
+        对应 3 个 token。双臂 18 维，token 顺序为
+        [臂0拇指, 臂0食指, 臂0中指, 臂1拇指, 臂1食指, 臂1中指]。
         """
         nF = self.config.tactile_total_fingers
         pfD = self.config.tactile_per_finger_dim
@@ -294,78 +263,45 @@ class Pi0(_model.BaseModel):
         reshaped = self._reshape_to_per_finger(tactile)   # [B, H, F, D] from your existing helper
         return reshaped   # never strip H, even when H==1
 
-    # ===== Stage-aware dynamic-route mask =====
-    # OPEN disables both routes. PRE_CONTACT activates only the STATIC route. CONTACT activates
-    # both routes after the historical tactile deviation crosses the dynamic activation threshold.
-    def _per_arm_contact(self, tactile: jax.Array) -> jax.Array:
-        """逐臂判断是否处于 CONTACT：历史窗口内接触 RMS 的峰值是否越过该臂阈值。
-
-        Args:
-            tactile: [B, D] or [B, H, D] -- normalized Observation.tactile.
-        Returns:
-            [B, A] bool。
-
-        Compute RMS per frame and take the maximum over the history window (current frame only
-        when H=1). This bridges intermittent force dips during light grasps: contact occurred
-        within the last H frames. On calibration data, recall rose from 61% to 75% for
-        Grasp_Egg carry segments and from 83% to 94% for Unplugging.
-        """
-        cfg = self.config
-        x = self._prepare_tactile_input(tactile).astype(jnp.float32)   # [B, H, A*F, D]
-        rms_per_arm = pi0_config.per_arm_contact_rms(
-            x,
-            num_fingers=cfg.tactile_num_fingers,
-            baseline=cfg.dynamic_route_contact_baseline,
-            finger_groups=cfg.dynamic_route_contact_finger_groups,
-            channels=cfg.dynamic_route_contact_channel_indices,
-            xp=jnp,
-        )                                                              # A 个 [B, H]
-        thresholds = cfg.dynamic_route_activation_thresholds
-        return jnp.stack(
-            [jnp.max(rms, axis=-1) > thresholds[arm] for arm, rms in enumerate(rms_per_arm)],
-            axis=1,
-        )                                                              # [B, A]
-
-    def _dynamic_route_stage_mask(
-        self, state: jax.Array, tactile: jax.Array, num_tactile_tokens: int
-    ) -> jax.Array:
-        """Activate dynamic-route tokens only during the inferred CONTACT stage.
-
-        Args:
-            state: [B, action_dim] -- normalized Observation.state（当前判据不使用，保留以便
-                需要时重新引入运动学条件）。
-            tactile: [B, D] or [B, H, D] -- normalized Observation.tactile.
-            num_tactile_tokens: Number of tactile tokens (= total_fingers).
-        Returns:
-            [B, num_tactile_tokens] bool; True means the token participates in attention.
-
-        两条路由的判据各自独立，职责分离：
-            STATIC （见 PaligemmaTokenizer）看末端执行器的闭合程度，决定「该不该给 VLM 看触觉」；
-            DYNAMIC（本函数）看触觉信号是否显著，决定「是否已经接触」。
-        DYNAMIC 不再串联「已闭合」这一条件。原因是在多自由度末端执行器上闭合信号并不对应接触：
-        在 wbc_pick 上实测，加上闭合条件对精确率零贡献（99.3% vs 99.4%），却让召回从 95.9%
-        掉到 72.8%（臂0）、99.5% 掉到 59.1%（臂1）—— 存在大量「按闭合信号算是张开、实际已经
-        接触」的帧（接触帧的闭合信号一直延伸到归一化下界 -1）。触觉 RMS 单独就是接近完美的
-        接触检测器（F1 97.6% / 97.9%）。
-        因此两条路由的开关并不互相嵌套：会出现 DYNAMIC 已打开而 STATIC 仍关闭的帧。
-
-        双臂时逐臂独立门控：得到 [B, A] 的激活标志后广播到该臂对应的 F 个 token。
-        序列长度始终是 A*F，门控只改 attention mask。左手抓取而右手张开时，右手 token
-        保持屏蔽，避免未接触手的静止噪声进入动作专家；mask 本身也把「哪只手在接触」
-        告诉了动作专家。
-        """
-        B = state.shape[0]
-        if not self.config.stage_aware_gating_enabled:
-            return jnp.ones((B, num_tactile_tokens), dtype=jnp.bool_)
-        active = self._per_arm_contact(tactile)                        # [B, A]
-        # 每条臂的激活标志复制到该臂的 F 个 token，展平顺序与 _reshape_to_per_finger 一致。
-        mask = jnp.repeat(active, self.config.tactile_num_fingers, axis=1)
-        return jnp.broadcast_to(mask, (B, num_tactile_tokens))
-
     def _encode_dynamic_route(self, tactile):
         """Encode tactile history as dynamic-route Action Expert tokens."""
         x = self._prepare_tactile_input(tactile)
         return self.dynamic_tactile_encoder(x)
+
+    def _future_tactile_representation_loss(
+        self, action_hidden: jax.Array, tactile: jax.Array, future_tactile: jax.Array
+    ) -> jax.Array:
+        """Cosine loss for next-step per-finger tactile representations.
+
+        The first action token predicts the history representation ending at ``t+1``.
+        The target shifts the current history by one frame and appends the future
+        frame. It reuses the dynamic encoder with stop-gradient.
+        """
+        future = self._prepare_tactile_input(future_tactile)
+        if future.shape[1] != 1:
+            raise ValueError(
+                f"Expected exactly one future tactile frame, got {future.shape[1]}"
+            )
+
+        history = self._prepare_tactile_input(tactile)
+        next_history = jnp.concatenate([history[:, 1:], future], axis=1)
+        target = self.dynamic_tactile_encoder(next_history)[:, None]
+        target = jax.lax.stop_gradient(target[..., : self.config.future_tactile_repr_dim])
+
+        num_fingers = self.config.tactile_total_fingers
+        finger_pe = self.dynamic_tactile_encoder.finger_identity_emb(
+            jnp.arange(num_fingers)
+        ).astype(action_hidden.dtype)
+        pred_input = action_hidden[:, :1, None, :] + finger_pe[None, None, :, :]
+        pred = self.future_tactile_pred_head(pred_input)
+
+        eps = jnp.asarray(1e-6, dtype=jnp.float32)
+        pred = pred.astype(jnp.float32)
+        target = target.astype(jnp.float32)
+        pred = pred / jnp.maximum(jnp.linalg.norm(pred, axis=-1, keepdims=True), eps)
+        target = target / jnp.maximum(jnp.linalg.norm(target, axis=-1, keepdims=True), eps)
+        per_finger_loss = 1.0 - jnp.sum(pred * target, axis=-1)
+        return jnp.mean(per_finger_loss, axis=-1)
 
     @at.typecheck
     def embed_prefix(
@@ -426,9 +362,7 @@ class Pi0(_model.BaseModel):
             tactile_tokens = self._encode_dynamic_route(obs.tactile)
             T_tac = tactile_tokens.shape[1]
             tokens.append(tactile_tokens)
-            # Set mask=False when there is no contact (open gripper or insignificant signal),
-            # preventing tactile tokens from participating in attention.
-            input_mask.append(self._dynamic_route_stage_mask(obs.state, obs.tactile, T_tac))
+            input_mask.append(jnp.ones((obs.state.shape[0], T_tac), dtype=jnp.bool_))
 
             if len(ar_mask) == 0:
                 ar_mask += [True] + [False] * (T_tac - 1)
@@ -464,10 +398,86 @@ class Pi0(_model.BaseModel):
         ar_mask = jnp.array(ar_mask)
         return tokens, input_mask, ar_mask, adarms_cond
 
+    def embed_future_force_suffix(self, observation, noisy_future, timestep):
+        """Three history conditions + three future queries, using the SAME encoder.
+
+        Future queries can read current conditions and one another. History
+        queries cannot read future queries. No action tokens enter this pass.
+        """
+        history = self._encode_dynamic_route(observation.tactile)
+        future = self._encode_dynamic_route(noisy_future)
+        tokens = jnp.concatenate([history, future], axis=1)
+        mask = jnp.ones(tokens.shape[:2], dtype=jnp.bool_)
+        n = self.config.tactile_total_fingers
+        ar = jnp.asarray([True] + [False] * (n - 1) + [True] + [False] * (n - 1))
+        time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
+        cond = nnx.swish(self.time_mlp_out(nnx.swish(self.time_mlp_in(time_emb))))
+        return tokens, mask, ar, cond
+
+    def _run_cached_suffix(self, prefix_mask, kv_cache, suffix):
+        tokens, mask, ar, cond = suffix
+        context_mask = jnp.broadcast_to(
+            prefix_mask[:, None, :], (tokens.shape[0], tokens.shape[1], prefix_mask.shape[1])
+        )
+        full_mask = jnp.concatenate([context_mask, make_attn_mask(mask, ar)], axis=-1)
+        positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(mask, axis=-1) - 1
+        (_, hidden), _ = self.PaliGemma.llm(
+            [None, tokens],
+            mask=full_mask,
+            positions=positions,
+            kv_cache=kv_cache,
+            adarms_cond=[None, cond],
+        )
+        return hidden
+
+    def predict_future_force_velocity(self, observation, noisy_future, timestep, prefix_mask, kv_cache):
+        """Return [B,H,9] normalized force velocities, not encoder-space targets."""
+        hidden = self._run_cached_suffix(
+            prefix_mask, kv_cache, self.embed_future_force_suffix(observation, noisy_future, timestep)
+        )
+        fingers = self.config.tactile_total_fingers
+        velocity = self.future_force_out_proj(hidden[:, -fingers:])
+        batch = velocity.shape[0]
+        return (
+            velocity.reshape(batch, fingers, self.config.dynamic_history_len, self.config.tactile_per_finger_dim)
+            .transpose(0, 2, 1, 3)
+            .reshape(batch, self.config.dynamic_history_len, self.config.tactile_dim)
+        )
+
+    def _future_force_flow_loss(self, rng, observation, prefix_mask, kv_cache):
+        if observation.future_tactile is None:
+            raise ValueError("future_tactile is required for future force flow training")
+        expected = (observation.state.shape[0], self.config.dynamic_history_len, self.config.tactile_dim)
+        if observation.future_tactile.shape != expected:
+            raise ValueError(f"Expected future_tactile shape {expected}, got {observation.future_tactile.shape}")
+        valid = observation.future_tactile_mask
+        if valid is None:
+            valid = jnp.ones(expected[:2], dtype=jnp.bool_)
+        if valid.shape != expected[:2]:
+            raise ValueError("future_tactile_mask must have shape [B,H]")
+        valid = valid.astype(jnp.bool_)
+        # Invalid tail values must not enter the joint per-finger encoder, even
+        # though their own errors are masked out below.
+        clean = jnp.where(valid[..., None], observation.future_tactile, 0.0)
+        noise_rng, time_rng = jax.random.split(rng)
+        noise = jax.random.normal(noise_rng, expected)
+        time = jax.random.beta(time_rng, 1.5, 1, (expected[0],)) * 0.999 + 0.001
+        noisy = time[:, None, None] * noise + (1 - time[:, None, None]) * clean
+        noisy = jnp.where(valid[..., None], noisy, 0.0)
+        target = noise - clean
+        velocity = self.predict_future_force_velocity(observation, noisy, time, prefix_mask, kv_cache)
+        error = jnp.where(valid[..., None], jnp.square(velocity.astype(jnp.float32) - target), 0.0)
+        counts = jnp.sum(valid, axis=-1) * self.config.tactile_dim
+        loss = jnp.sum(error, axis=(-2, -1)) / jnp.maximum(counts, 1)
+        return loss, valid
+
     @override
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
+        return self.compute_loss_with_metrics(rng, observation, actions, train=train)[0]
+
+    def compute_loss_with_metrics(self, rng, observation, actions, *, train: bool = False):
         preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
 
@@ -481,16 +491,49 @@ class Pi0(_model.BaseModel):
         # one big forward pass of prefix + suffix at once
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
-        input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
-        ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
-        attn_mask = make_attn_mask(input_mask, ar_mask)
-        positions = jnp.cumsum(input_mask, axis=1) - 1
-        (prefix_out, suffix_out), _ = self.PaliGemma.llm(
-            [prefix_tokens, suffix_tokens], mask=attn_mask, positions=positions, adarms_cond=[None, adarms_cond]
-        )
-        v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+        if self.config.use_future_force_prediction:
+            # Cache current visual-language context ONCE, with gradients intact.
+            # The action pass sees no future targets, even during training.
+            _, kv_cache = self.PaliGemma.llm(
+                [prefix_tokens, None],
+                mask=make_attn_mask(prefix_mask, prefix_ar_mask),
+                positions=jnp.cumsum(prefix_mask, axis=1) - 1,
+            )
+            suffix_out = self._run_cached_suffix(
+                prefix_mask, kv_cache, (suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond)
+            )
+        else:
+            input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
+            ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
+            attn_mask = make_attn_mask(input_mask, ar_mask)
+            positions = jnp.cumsum(input_mask, axis=1) - 1
+            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+                [prefix_tokens, suffix_tokens], mask=attn_mask, positions=positions,
+                adarms_cond=[None, adarms_cond],
+            )
+        action_hidden = suffix_out[:, -self.action_horizon :]
+        v_t = self.action_out_proj(action_hidden)
 
-        return jnp.mean(jnp.square(v_t - u_t), axis=-1)
+        action_loss = jnp.mean(jnp.square(v_t - u_t), axis=-1)
+        metrics = {"action_loss": jnp.mean(action_loss)}
+        if self.config.use_future_force_prediction:
+            tactile_loss, valid = self._future_force_flow_loss(
+                jax.random.fold_in(rng, 0x544143), observation, prefix_mask, kv_cache
+            )
+            metrics["future_force_loss"] = jnp.mean(tactile_loss)
+            metrics["future_force_valid_fraction"] = jnp.mean(valid)
+            loss = action_loss + self.config.future_tactile_loss_weight * tactile_loss[:, None]
+            return loss, metrics
+        if self.config.use_future_tactile_prediction:
+            if observation.future_tactile is None:
+                raise ValueError(
+                    "future_tactile is required when predict_future_tactile=True."
+                )
+            tactile_loss = self._future_tactile_representation_loss(
+                action_hidden, observation.tactile, observation.future_tactile
+            )
+            action_loss = action_loss + self.config.future_tactile_loss_weight * tactile_loss
+        return action_loss, metrics
 
     @override
     def sample_actions(

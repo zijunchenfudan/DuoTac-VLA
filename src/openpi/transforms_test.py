@@ -85,32 +85,83 @@ def test_tokenize_no_prompt():
         transform({})
 
 
-def test_static_tactile_route_requires_tactile_input():
-    transform = _transforms.TokenizePrompt(
-        _tokenizer.PaligemmaTokenizer(),
-        use_static_tactile_route=True,
+def test_pi05_prompt_has_no_tactile_section():
+    tokenizer = _tokenizer.PaligemmaTokenizer(max_len=200)
+    state = np.zeros(8, dtype=np.float32)
+    tokens, mask = tokenizer.tokenize("Pick up the object", state)
+    text = tokenizer._tokenizer.decode([int(t) for t in tokens[: int(mask.sum())]])
+
+    assert text.startswith("Task: Pick up the object, State:")
+    assert "Tactile" not in text
+    assert text.rstrip().endswith("Action:")
+
+
+def test_select_primary_finger_forces():
+    tactile = np.arange(20, dtype=np.float32)
+    transform = _transforms.SelectTactileChannels(
+        indices=(0, 1, 2, 4, 5, 6, 8, 9, 10),
+        raw_dim=20,
     )
+    selected = transform({"tactile": tactile})["tactile"]
+    np.testing.assert_array_equal(selected, [0, 1, 2, 4, 5, 6, 8, 9, 10])
+    # A history window keeps the time axis and only slices channels.
+    history = np.stack([tactile, tactile + 100])
+    selected_history = transform({"tactile": history})["tactile"]
+    assert selected_history.shape == (2, 9)
+    np.testing.assert_array_equal(selected_history[1], np.array([0, 1, 2, 4, 5, 6, 8, 9, 10]) + 100)
 
-    with pytest.raises(ValueError, match="use_static_tactile_route=True"):
-        transform({"prompt": "Pick up the object", "state": np.zeros(8)})
 
-
-def test_stage_aware_static_route_activation():
-    tokenizer = _tokenizer.PaligemmaTokenizer(
-        max_len=200,
-        stage_state_index=7,
-        static_route_activation_threshold=0.0,
+def test_split_tactile_history_and_future_targets():
+    transform = _transforms.SelectDynamicTactileHistory(
+        dynamic_history_len=3,
+        future_horizon=4,
     )
-    tactile = np.zeros(20, dtype=np.float32)
-    open_state = np.zeros(8, dtype=np.float32)
-    open_state[7] = -1.0
-    pre_contact_state = open_state.copy()
-    pre_contact_state[7] = 1.0
+    tactile = np.arange(7 * 2, dtype=np.float32).reshape(7, 2)
 
-    _, open_mask = tokenizer.tokenize("Pick up the object", open_state, tactile)
-    _, pre_contact_mask = tokenizer.tokenize("Pick up the object", pre_contact_state, tactile)
+    result = transform({"tactile": tactile})
 
-    assert pre_contact_mask.sum() > open_mask.sum()
+    np.testing.assert_array_equal(result["tactile"], tactile[:3])
+    np.testing.assert_array_equal(result["future_tactile"], tactile[3:7])
+
+
+def test_primary_finger_selection_preserves_all_15_history_frames():
+    tactile = np.arange(15 * 20, dtype=np.float32).reshape(15, 20)
+    indices = (0, 1, 2, 4, 5, 6, 8, 9, 10)
+    select = _transforms.SelectTactileChannels(indices=indices, raw_dim=20)
+    history = _transforms.SelectDynamicTactileHistory(dynamic_history_len=15)
+    result = history(select({"tactile": tactile}))
+    assert result["tactile"].shape == (15, 9)
+    np.testing.assert_array_equal(result["tactile"], tactile[:, indices])
+    assert "future_tactile" not in result
+
+
+def test_tactile_split_leaves_inference_frame_unchanged():
+    transform = _transforms.SelectDynamicTactileHistory(
+        dynamic_history_len=3,
+        future_horizon=4,
+    )
+    tactile = np.arange(20, dtype=np.float32)
+
+    result = transform({"tactile": tactile})
+
+    np.testing.assert_array_equal(result["tactile"], tactile)
+    assert "future_tactile" not in result
+
+
+def test_shared_force_split_masks_future_tail_and_accepts_history_only():
+    transform = _transforms.SelectDynamicTactileHistory(11, 11, allow_history_only=True)
+    sequence = np.arange(22 * 9, dtype=np.float32).reshape(22, 9)
+    padding = np.r_[np.zeros(13, dtype=bool), np.ones(9, dtype=bool)]
+    result = transform({"tactile": sequence, "tactile_is_pad": padding})
+    np.testing.assert_array_equal(result["tactile"], sequence[:11])
+    np.testing.assert_array_equal(result["future_tactile"], sequence[11:])
+    np.testing.assert_array_equal(result["future_tactile_mask"], [True, True] + [False] * 9)
+    assert "tactile_is_pad" not in result
+    inference = transform({"tactile": sequence[:11]})
+    np.testing.assert_array_equal(inference["tactile"], sequence[:11])
+    assert "future_tactile" not in inference
+    with pytest.raises(ValueError, match="Expected at least"):
+        transform({"tactile": sequence[:15]})
 
 
 def test_transform_dict():

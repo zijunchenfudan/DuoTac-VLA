@@ -80,6 +80,13 @@ def check_pytree_equality(*, expected: PyTree, got: PyTree, check_shapes: bool =
     if check_shapes or check_dtypes:
 
         def check(kp, x, y):
+            # use_bias=False 的层把 bias 存成 None，两边都没有数组可比较。
+            if x is None or y is None:
+                if x is not None or y is not None:
+                    raise ValueError(
+                        f"None mismatch at {jax.tree_util.keystr(kp)}: expected {type(x).__name__}, got {type(y).__name__}"
+                    )
+                return
             if check_shapes and x.shape != y.shape:
                 raise ValueError(f"Shape mismatch at {jax.tree_util.keystr(kp)}: expected {x.shape}, got {y.shape}")
 

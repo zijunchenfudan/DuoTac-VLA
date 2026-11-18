@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 HANDS = ["左手", "右手"]
-# 手指编号与解剖名称的对应，与 Pi0Config.dynamic_route_contact_fingers 的下标一致。
+# 手指编号与解剖名称的对应：0 拇指、1 食指、2 中指、3 无名指、4 小指。
 FINGERS = ["拇指", "食指", "中指", "无名指", "小指"]
 CHANNELS = ["fx", "fy", "fz", "proximity"]
 CHANNEL_LABELS = ["fx（切向力 x）", "fy（切向力 y）", "fz（法向力）", "proximity（接近度）"]

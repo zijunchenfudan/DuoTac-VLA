@@ -92,6 +92,10 @@ def _merge_params(loaded_params: at.Params, params: at.Params, *, missing_regex:
     shape_mismatched = []
     for k, v in flat_loaded.items():
         if k in flat_ref:
+            # use_bias=False 的 Linear / LayerNorm 仍会在参数树里留一个 bias=None。
+            # checkpoint 和当前模型两边都是空位，没有数组可拷贝。
+            if v is None or flat_ref[k] is None:
+                continue
             # 形状不符的参数直接跳过，让它保持模型自己的随机初始化。
             # 最典型的情形是微调到动作维度不同的机器人：action_in_proj / action_out_proj 依赖
             # action_dim，checkpoint 的 32 维填不进 47 维的位置。此处不拦截的话，下游
