@@ -24,7 +24,7 @@ During teleoperation, the operator uses live tactile feedback to detect a failed
 
 ## Implementation in this repository
 
-The JAX model implements tactile conditioning through the Action Expert. `DYNAMIC` and `DUAL` both select the same dynamic encoder, while `NONE` disables tactile injection. The VLM prefix uses image and prompt tokens, with robot state included in the π₀.₅ prompt. In either tactile mode, the Action Expert receives the tactile tokens whenever a history is supplied.
+The JAX model implements tactile conditioning through the Action Expert. `DYNAMIC` and `DUAL` both select the same dynamic encoder, while `NONE` disables tactile injection. The VLM prefix uses image and prompt tokens, with robot state tokenized into the prompt when discrete state input is enabled. In either tactile mode, the Action Expert receives the tactile tokens whenever a history is supplied.
 
 - **Input channels.** The raw layout is five fingertips with `(Fx, Fy, Fz, proximity)` per fingertip. The model keeps `(Fx, Fy, Fz)` for the thumb, index, and middle fingers. This gives nine values and three tactile tokens per arm. Dual-arm inputs concatenate the two arms in order, yielding 18 values and six tokens.
 - **History encoder.** `dynamic_history_len` and `dynamic_history_stride` specify the causal window ending at the current observation. The encoder concatenates each finger's force samples from oldest to newest, applies a shared two-layer MLP, and adds a learned finger-identity embedding. The Action Expert receives these tactile tokens before the action tokens.
@@ -37,5 +37,3 @@ The JAX model implements tactile conditioning through the Action Expert. `DYNAMI
 | [`pi0.py`](src/openpi/models/pi0.py) | `DynamicTactileEncoder`, Action Expert integration, and tactile prediction losses |
 | [`transforms.py`](src/openpi/transforms.py) | Channel selection and splitting history from future targets |
 | [`duotac_vla_test.py`](src/openpi/models/duotac_vla_test.py) | Tests for tactile modes, history ordering, and single- and dual-arm inputs |
-
-Built on [OpenPI](https://github.com/Physical-Intelligence/openpi).
